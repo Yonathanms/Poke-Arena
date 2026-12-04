@@ -1,0 +1,13 @@
+apiVersion: 1
+
+providers:
+  - name: pokearena-dashboards
+    orgId: 1
+    folder: Poké-Arena
+    type: file
+    disableDeletion: false
+    editable: true
+    updateIntervalSeconds: 15
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false
