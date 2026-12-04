@@ -24,6 +24,7 @@ dependencies = [
     "PyJWT[crypto]>=2.13,<3",
     "python-multipart>=0.0.33,<1",
     "redis>=5.0.0",
+    "prometheus-client>=0.20.0",
 ]
 
 [project.optional-dependencies]

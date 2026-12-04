@@ -31,6 +31,7 @@ from src.modules.partidas_emparejamiento.partidas_emparejamiento_module import (
 from src.shared.cache import close_cache, get_cache
 from src.shared.config import get_settings
 from src.shared.http_module import registrar_errores
+from src.shared.observabilidad import registrar_observabilidad
 
 
 @asynccontextmanager
@@ -101,6 +102,8 @@ def crear_app() -> FastAPI:
         expose_headers=["X-Correlation-ID", "Retry-After", "ETag", "X-Match-ID"],
     )
     registrar_errores(app)
+    if settings.METRICS_ENABLED:
+        registrar_observabilidad(app)
     app.include_router(
         identidad_module.crear_router_identidad(provisionar_google), prefix=settings.API_V1_PREFIX
     )

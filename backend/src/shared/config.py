@@ -82,6 +82,9 @@ class Settings(EnvironmentSettings):
     REDIS_URL: str | None = Field(default=None, repr=False, exclude=True)
     CACHE_TIMEOUT_SECONDS: float = Field(default=0.15, ge=0.05, le=2.0)
 
+    # Observabilidad (Prometheus / Grafana)
+    METRICS_ENABLED: bool = True
+
     # Matchmaking y Partidas (Sprint 3)
     MATCHMAKING_HEARTBEAT_TIMEOUT_SECONDS: int = Field(default=30, ge=5, le=300)
     MATCHMAKING_BOT_OFFER_SECONDS: int = Field(default=60, ge=5, le=600)
