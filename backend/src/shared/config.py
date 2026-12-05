@@ -85,6 +85,15 @@ class Settings(EnvironmentSettings):
     # Observabilidad (Prometheus / Grafana)
     METRICS_ENABLED: bool = True
 
+    # Logging de aplicación (consola / archivo en directorio dedicado)
+    LOG_OUTPUT: Literal["console", "file", "both"] = "console"
+    LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    LOG_DIR: str = "./logs"
+    LOG_FILE_NAME: str = "pokearena.jsonl"
+    LOG_MAX_BYTES: int = Field(default=10_485_760, ge=1_024, le=104_857_600)
+    LOG_BACKUP_COUNT: int = Field(default=5, ge=1, le=50)
+    LOG_CONSOLE_PRETTY: bool = True
+
     # Matchmaking y Partidas (Sprint 3)
     MATCHMAKING_HEARTBEAT_TIMEOUT_SECONDS: int = Field(default=30, ge=5, le=300)
     MATCHMAKING_BOT_OFFER_SECONDS: int = Field(default=60, ge=5, le=600)
@@ -143,12 +152,32 @@ class Settings(EnvironmentSettings):
             raise ValueError("Configure una URL no vacía para el driver de base de datos esperado")
         return value
 
-    @field_validator("UPLOAD_DIR")
+    @field_validator("UPLOAD_DIR", "LOG_DIR")
     @classmethod
     def resolve_upload_dir(cls, value: str) -> str:
         """Resuelve almacenamiento local desde raíz sin crear ni modificar archivos."""
         path = Path(value).expanduser()
         return str(path if path.is_absolute() else REPOSITORY_ROOT / path)
+
+    @field_validator("LOG_OUTPUT", mode="before")
+    @classmethod
+    def normalize_log_output(cls, value: Any) -> Any:
+        """Normaliza el destino de logging a minúsculas."""
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("LOG_LEVEL", mode="before")
+    @classmethod
+    def normalize_log_level(cls, value: Any) -> Any:
+        """Normaliza el nivel de logging a mayúsculas."""
+        return value.strip().upper() if isinstance(value, str) else value
+
+    @field_validator("LOG_FILE_NAME")
+    @classmethod
+    def validate_log_file_name(cls, value: str) -> str:
+        """Exige un nombre de archivo simple dentro de LOG_DIR sin rutas relativas."""
+        if not fullmatch(r"[A-Za-z0-9._-]{1,120}", value) or ".." in value:
+            raise ValueError("Nombre de archivo de log inválido")
+        return value
 
     @field_validator("DEBUG", mode="before")
     @classmethod

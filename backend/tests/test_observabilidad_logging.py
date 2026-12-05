@@ -315,3 +315,85 @@ async def test_filtro_metrics_oculta_200_y_alerta_si_falla_exportacion(
     assert alerta["path"] == "/metrics"
     assert alerta["error_type"] == "RuntimeError"
     assert "registro prometheus dañado" in alerta["exception"]
+
+
+def test_logging_archivo_escribe_ndjson_en_directorio_dedicado_y_rota(tmp_path: Any) -> None:
+    from pathlib import Path
+
+    from src.shared.observabilidad import configurar_logging
+
+    dir_logs = Path(tmp_path) / "logs_dedicados"
+    assert not dir_logs.exists()
+
+    buffer_consola = io.StringIO()
+    configurar_logging(
+        salida="file",
+        nivel="INFO",
+        log_dir=dir_logs,
+        archivo="pokearena.jsonl",
+        max_bytes=500,
+        backup_count=2,
+        stream=buffer_consola,
+    )
+
+    try:
+        logger = obtener_logger("archivo_test")
+        for idx in range(6):
+            logger.info(
+                "Evento de prueba en archivo",
+                extra={"datos": {"event": "test_file_event", "seq": idx}},
+            )
+    finally:
+        # Cierra el archivo antes de leer/limpiar en Windows.
+        configurar_logging(salida="console", stream=buffer_consola)
+
+    # En modo file puro no se debe escribir nada en consola.
+    assert buffer_consola.getvalue() == ""
+
+    archivo_principal = dir_logs / "pokearena.jsonl"
+    assert archivo_principal.exists()
+    # Con max_bytes=500 y 6 eventos JSON debe haber rotado al menos a .1.
+    assert (dir_logs / "pokearena.jsonl.1").exists()
+
+    contenido = archivo_principal.read_text(encoding="utf-8")
+    assert "====[LOG" not in contenido
+    lineas = [linea for linea in contenido.splitlines() if linea.strip()]
+    assert len(lineas) >= 1
+    ultimo = json.loads(lineas[-1])
+    assert ultimo["event"] == "test_file_event"
+    assert ultimo["logger"] == "pokearena.archivo_test"
+
+
+def test_logging_both_escribe_consola_bonita_y_archivo_ndjson(tmp_path: Any) -> None:
+    from pathlib import Path
+
+    from src.shared.observabilidad import configurar_logging
+
+    dir_logs = Path(tmp_path) / "logs_both"
+    buffer_consola = io.StringIO()
+    configurar_logging(
+        salida="both",
+        nivel="INFO",
+        log_dir=dir_logs,
+        archivo="pokearena.jsonl",
+        pretty_console=True,
+        stream=buffer_consola,
+    )
+
+    try:
+        obtener_logger("both_test").warning(
+            "Evento simultáneo",
+            extra={"datos": {"event": "dual_output", "status_code": 409}},
+        )
+    finally:
+        configurar_logging(salida="console", stream=io.StringIO())
+
+    # Consola: formato pretty con encabezado.
+    assert "====[LOG | WARNING | dual_output]====" in buffer_consola.getvalue()
+
+    # Archivo: 1 línea NDJSON compacta sin encabezado.
+    lineas_archivo = (dir_logs / "pokearena.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lineas_archivo) == 1
+    registro = json.loads(lineas_archivo[0])
+    assert registro["event"] == "dual_output"
+    assert registro["status_code"] == 409

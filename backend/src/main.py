@@ -33,7 +33,7 @@ from src.shared.cache import close_cache, get_cache
 from src.shared.config import get_settings
 from src.shared.http_module import registrar_errores
 from src.shared.observabilidad import (
-    configurar_logging_consola,
+    configurar_logging,
     obtener_logger,
     registrar_logging_http,
     registrar_observabilidad,
@@ -110,7 +110,15 @@ def crear_app() -> FastAPI:
         expose_headers=["X-Correlation-ID", "Retry-After", "ETag", "X-Match-ID"],
     )
     registrar_errores(app)
-    configurar_logging_consola()
+    configurar_logging(
+        salida=settings.LOG_OUTPUT,
+        nivel=settings.LOG_LEVEL,
+        log_dir=settings.LOG_DIR,
+        archivo=settings.LOG_FILE_NAME,
+        max_bytes=settings.LOG_MAX_BYTES,
+        backup_count=settings.LOG_BACKUP_COUNT,
+        pretty_console=settings.LOG_CONSOLE_PRETTY,
+    )
     registrar_logging_http(app)
     if settings.METRICS_ENABLED:
         registrar_observabilidad(app)

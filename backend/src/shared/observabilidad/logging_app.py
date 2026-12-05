@@ -10,10 +10,13 @@ import logging
 import sys
 from contextvars import ContextVar, Token
 from datetime import UTC, datetime
-from typing import Any, TextIO
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Any, Literal, TextIO
 
 NAMESPACE_LOGGER = "pokearena"
 NOMBRE_SERVICIO = "pokearena-api"
+SalidaLogging = Literal["console", "file", "both"]
 
 _correlation_id_ctx: ContextVar[str | None] = ContextVar(
     "pokearena_correlation_id",
@@ -93,27 +96,67 @@ def _silenciar_scrapes_metricas_ok() -> None:
         logger_acceso.addFilter(_FiltroAccesoMetricas())
 
 
+def configurar_logging(
+    *,
+    salida: SalidaLogging = "console",
+    nivel: str = "INFO",
+    log_dir: str | Path | None = None,
+    archivo: str = "pokearena.jsonl",
+    max_bytes: int = 10_485_760,
+    backup_count: int = 5,
+    pretty_console: bool = True,
+    stream: TextIO | None = None,
+) -> logging.Logger:
+    """Configura el logger ``pokearena`` para consola, archivo dedicado o ambos (idempotente)."""
+    logger_raiz = logging.getLogger(NAMESPACE_LOGGER)
+    nivel_numerico = getattr(logging, nivel.upper(), logging.INFO)
+    logger_raiz.setLevel(nivel_numerico)
+    logger_raiz.propagate = False
+
+    for handler_previo in list(logger_raiz.handlers):
+        logger_raiz.removeHandler(handler_previo)
+        handler_previo.close()
+
+    if salida in {"console", "both"}:
+        handler_consola = logging.StreamHandler(stream or sys.stdout)
+        handler_consola.setLevel(nivel_numerico)
+        handler_consola.setFormatter(JsonConsoleFormatter(pretty=pretty_console))
+        logger_raiz.addHandler(handler_consola)
+
+    if salida in {"file", "both"}:
+        if not log_dir:
+            raise ValueError("log_dir es obligatorio cuando salida es 'file' o 'both'")
+        directorio_logs = Path(log_dir)
+        directorio_logs.mkdir(parents=True, exist_ok=True)
+        ruta_archivo = directorio_logs / archivo
+        handler_archivo = RotatingFileHandler(
+            filename=ruta_archivo,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding="utf-8",
+        )
+        handler_archivo.setLevel(nivel_numerico)
+        # En archivo siempre 1 línea JSON compacta (NDJSON) para ingesta por herramientas futuras.
+        handler_archivo.setFormatter(JsonConsoleFormatter(pretty=False))
+        logger_raiz.addHandler(handler_archivo)
+
+    _silenciar_scrapes_metricas_ok()
+    return logger_raiz
+
+
 def configurar_logging_consola(
     nivel: str = "INFO",
     stream: TextIO | None = None,
     *,
     pretty: bool = True,
 ) -> logging.Logger:
-    """Configura el logger base ``pokearena`` con salida JSON en consola (idempotente)."""
-    logger_raiz = logging.getLogger(NAMESPACE_LOGGER)
-    nivel_numerico = getattr(logging, nivel.upper(), logging.INFO)
-    logger_raiz.setLevel(nivel_numerico)
-    logger_raiz.propagate = False
-
-    # Indicamos que la salida va a consola
-    handler = logging.StreamHandler(stream or sys.stdout)
-    handler.setLevel(nivel_numerico)
-    handler.setFormatter(JsonConsoleFormatter(pretty=pretty))
-
-    logger_raiz.handlers.clear()
-    logger_raiz.addHandler(handler)
-    _silenciar_scrapes_metricas_ok()
-    return logger_raiz
+    """Atajo para configurar únicamente salida JSON a consola."""
+    return configurar_logging(
+        salida="console",
+        nivel=nivel,
+        pretty_console=pretty,
+        stream=stream,
+    )
 
 
 def obtener_logger(nombre: str) -> logging.Logger:

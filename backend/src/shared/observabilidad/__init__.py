@@ -2,6 +2,7 @@
 
 from .logging_app import (
     JsonConsoleFormatter,
+    configurar_logging,
     configurar_logging_consola,
     establecer_correlation_id,
     obtener_correlation_id,
@@ -16,6 +17,7 @@ __all__ = [
     "JsonConsoleFormatter",
     "LoggingHttpMiddleware",
     "ObservabilidadHttpMiddleware",
+    "configurar_logging",
     "configurar_logging_consola",
     "establecer_correlation_id",
     "obtener_correlation_id",
