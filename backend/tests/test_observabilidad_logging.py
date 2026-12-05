@@ -12,9 +12,9 @@ from src.shared.observabilidad import configurar_logging_consola, obtener_logger
 
 def test_logging_consola_emite_json_estructurado_y_sin_duplicados() -> None:
     buffer = io.StringIO()
-    configurar_logging_consola(nivel="INFO", stream=buffer)
+    configurar_logging_consola(nivel="INFO", stream=buffer, pretty=False)
     # Llamar dos veces no debe duplicar handlers ni líneas.
-    configurar_logging_consola(nivel="INFO", stream=buffer)
+    configurar_logging_consola(nivel="INFO", stream=buffer, pretty=False)
 
     logger = obtener_logger("health")
     logger.info(
@@ -48,6 +48,24 @@ def test_logging_consola_emite_json_estructurado_y_sin_duplicados() -> None:
     assert registro["timestamp"].endswith("Z")
 
 
+def test_logging_consola_pretty_incluye_encabezado_y_json_indentado() -> None:
+    buffer = io.StringIO()
+    configurar_logging_consola(nivel="INFO", stream=buffer, pretty=True)
+
+    logger = obtener_logger("health")
+    logger.info(
+        "Health check completado",
+        extra={"datos": {"event": "health_check_ok", "status_code": 200}},
+    )
+
+    salida = buffer.getvalue()
+    assert "====[LOG | INFO | health_check_ok]====" in salida
+    json_texto = salida.split("====[LOG | INFO | health_check_ok]====", maxsplit=1)[1].strip()
+    registro = json.loads(json_texto)
+    assert registro["event"] == "health_check_ok"
+    assert registro["status_code"] == 200
+
+
 @pytest.mark.asyncio
 async def test_health_check_loguea_ok_y_degradado_en_json(
     monkeypatch: pytest.MonkeyPatch,
@@ -56,7 +74,7 @@ async def test_health_check_loguea_ok_y_degradado_en_json(
     import src.main as main_mod
 
     buffer = io.StringIO()
-    configurar_logging_consola(nivel="INFO", stream=buffer)
+    configurar_logging_consola(nivel="INFO", stream=buffer, pretty=False)
 
     settings_fake = SimpleNamespace(
         ENVIRONMENT="test",

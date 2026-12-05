@@ -16,7 +16,11 @@ NOMBRE_SERVICIO = "pokearena-api"
 
 
 class JsonConsoleFormatter(logging.Formatter):
-    """Formatea registros de logging como una línea JSON lista para consola o ingesta. El objetivo es APLANAR los datos."""
+    """Formatea registros en JSON (bonito con encabezado en consola o 1 línea para archivos)."""
+
+    def __init__(self, *, pretty: bool = True) -> None:
+        super().__init__()
+        self._pretty = pretty
 
     def format(self, record: logging.LogRecord) -> str:
         marca_tiempo = (
@@ -40,12 +44,20 @@ class JsonConsoleFormatter(logging.Formatter):
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
 
-        return json.dumps(payload, ensure_ascii=False, default=str)
+        if not self._pretty:
+            return json.dumps(payload, ensure_ascii=False, default=str)
+
+        etiqueta = str(payload.get("event") or record.name)
+        encabezado = f"====[LOG | {record.levelname} | {etiqueta}]===="
+        cuerpo = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+        return f"\n{encabezado}\n{cuerpo}"
 
 
 def configurar_logging_consola(
     nivel: str = "INFO",
     stream: TextIO | None = None,
+    *,
+    pretty: bool = True,
 ) -> logging.Logger:
     """Configura el logger base ``pokearena`` con salida JSON en consola (idempotente)."""
     logger_raiz = logging.getLogger(NAMESPACE_LOGGER)
@@ -56,7 +68,7 @@ def configurar_logging_consola(
     # Indicamos que la salida va a consola
     handler = logging.StreamHandler(stream or sys.stdout)
     handler.setLevel(nivel_numerico)
-    handler.setFormatter(JsonConsoleFormatter())
+    handler.setFormatter(JsonConsoleFormatter(pretty=pretty))
 
     logger_raiz.handlers.clear()
     logger_raiz.addHandler(handler)
