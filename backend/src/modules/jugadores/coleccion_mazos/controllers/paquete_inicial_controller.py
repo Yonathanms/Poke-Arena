@@ -1,6 +1,5 @@
 """HTTP del paquete inicial y dependencia de acceso para funciones de jugador."""
 
-import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 
@@ -10,6 +9,7 @@ from pydantic import BaseModel, ConfigDict
 from src.modules.identidad.gestion_sesiones.domain.sesion_model import Principal
 from src.shared.errores_rfc7807.respuestas import respuestas_documentadas
 from src.shared.http_module import problema
+from src.shared.observabilidad import obtener_logger
 from src.shared.seguridad_roles.bearer import token_plataforma
 
 from ..domain.entrega_inicial_model import (
@@ -24,7 +24,7 @@ from ..domain.entrega_inicial_model import (
 from ..services.entrega_inicial_service import EntregaInicial
 from ..services.paquete_inicial_service import PaqueteInicial
 
-logger = logging.getLogger(__name__)
+logger = obtener_logger("jugadores.paquete_inicial")
 
 
 class ConfirmarApertura(BaseModel):

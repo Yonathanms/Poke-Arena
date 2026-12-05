@@ -1,6 +1,5 @@
 """Respuesta uniforme de errores sin datos de entrada ni detalles internos."""
 
-import logging
 from http import HTTPStatus
 from uuid import uuid4
 
@@ -9,8 +8,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from src.shared.observabilidad import obtener_logger
+
 MEDIA_TYPE = "application/problem+json"
-logger = logging.getLogger(__name__)
+logger = obtener_logger("http.errores")
 
 
 def problema(
