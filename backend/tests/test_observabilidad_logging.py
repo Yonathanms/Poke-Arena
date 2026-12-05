@@ -144,3 +144,174 @@ async def test_health_check_loguea_ok_y_degradado_en_json(
     assert lineas_fail[1]["level"] == "WARNING"
     assert lineas_fail[1]["event"] == "health_check_degraded"
     assert lineas_fail[1]["health_status"] == "degraded"
+
+
+@pytest.mark.asyncio
+async def test_middleware_http_y_errores_rfc7807_comparten_correlation_id() -> None:
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from pydantic import BaseModel
+
+    from src.shared.http_module import problema, registrar_errores
+    from src.shared.observabilidad import registrar_logging_http
+
+    buffer = io.StringIO()
+    configurar_logging_consola(nivel="INFO", stream=buffer, pretty=False)
+
+    app = FastAPI()
+    registrar_errores(app)
+    registrar_logging_http(app)
+
+    class _Entrada(BaseModel):
+        nombre: str
+
+    @app.get("/api/v1/demo/items/{item_id}")
+    async def ok_item(item_id: str) -> dict[str, str]:
+        return {"id": item_id}
+
+    @app.post("/api/v1/demo/validar")
+    async def validar(body: _Entrada) -> dict[str, str]:
+        return {"nombre": body.nombre}
+
+    @app.get("/api/v1/demo/conflicto")
+    async def conflicto() -> None:
+        raise problema(409, "cubos_insuficientes", "No tienes cubos.")
+
+    @app.get("/api/v1/demo/caido")
+    async def caido() -> None:
+        raise problema(503, "servicio_no_disponible", "Dependencia no disponible.")
+
+    @app.get("/api/v1/demo/boom")
+    async def boom() -> None:
+        raise RuntimeError("fallo inesperado")
+
+    @app.get("/metrics")
+    async def metricas() -> dict[str, str]:
+        return {"ok": "1"}
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        r_ok = await client.get("/api/v1/demo/items/abc-123")
+        assert r_ok.status_code == 200
+        assert "x-correlation-id" in r_ok.headers
+
+        r_val = await client.post("/api/v1/demo/validar", json={})
+        assert r_val.status_code == 422
+
+        r_409 = await client.get("/api/v1/demo/conflicto")
+        assert r_409.status_code == 409
+
+        r_503 = await client.get("/api/v1/demo/caido")
+        assert r_503.status_code == 503
+
+        r_500 = await client.get("/api/v1/demo/boom")
+        assert r_500.status_code == 500
+
+        r_metrics = await client.get("/metrics")
+        assert r_metrics.status_code == 200
+
+    registros = [json.loads(linea) for linea in buffer.getvalue().splitlines() if linea.strip()]
+
+    # /metrics no debe generar logs HTTP.
+    assert all(r.get("path") != "/metrics" for r in registros)
+
+    # 200 OK -> INFO con plantilla de ruta y mismo correlation_id que el header.
+    log_ok = next(
+        r for r in registros if r.get("event") == "http_request" and r.get("status_code") == 200
+    )
+    assert log_ok["level"] == "INFO"
+    assert log_ok["path"] == "/api/v1/demo/items/{item_id}"
+    assert log_ok["correlation_id"] == r_ok.headers["x-correlation-id"]
+
+    # 422 -> WARNING de validación + WARNING del middleware con mismo correlation_id.
+    cid_422 = r_val.headers["x-correlation-id"]
+    log_val = next(r for r in registros if r.get("event") == "validation_error")
+    assert log_val["level"] == "WARNING"
+    assert log_val["error_code"] == "solicitud_invalida"
+    assert log_val["correlation_id"] == cid_422
+
+    # 409 -> WARNING con error_code y mismo correlation_id.
+    cid_409 = r_409.headers["x-correlation-id"]
+    log_409 = next(
+        r for r in registros if r.get("event") == "http_error" and r.get("status_code") == 409
+    )
+    assert log_409["level"] == "WARNING"
+    assert log_409["error_code"] == "cubos_insuficientes"
+    assert log_409["correlation_id"] == cid_409
+
+    # 503 -> ERROR con error_code y mismo correlation_id.
+    cid_503 = r_503.headers["x-correlation-id"]
+    log_503 = next(
+        r for r in registros if r.get("event") == "http_error" and r.get("status_code") == 503
+    )
+    assert log_503["level"] == "ERROR"
+    assert log_503["error_code"] == "servicio_no_disponible"
+    assert log_503["correlation_id"] == cid_503
+
+    # 500 -> ERROR con traceback y error_type.
+    log_500 = next(r for r in registros if r.get("event") == "unhandled_exception")
+    assert log_500["level"] == "ERROR"
+    assert log_500["error_type"] == "RuntimeError"
+    assert "RuntimeError: fallo inesperado" in log_500["exception"]
+    assert log_500["correlation_id"] == r_500.headers["x-correlation-id"]
+
+
+@pytest.mark.asyncio
+async def test_filtro_metrics_oculta_200_y_alerta_si_falla_exportacion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import logging
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from prometheus_client import CollectorRegistry
+
+    import src.shared.observabilidad.metricas as metricas_mod
+    from src.shared.observabilidad import registrar_observabilidad
+
+    buffer = io.StringIO()
+    configurar_logging_consola(nivel="INFO", stream=buffer, pretty=False)
+
+    # El filtro en uvicorn.access oculta GET /metrics 200, pero deja pasar errores 500.
+    logger_acceso = logging.getLogger("uvicorn.access")
+    rec_ok = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "",
+        0,
+        '127.0.0.1:1234 - "GET /metrics HTTP/1.1" 200',
+        (),
+        None,
+    )
+    rec_err = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "",
+        0,
+        '127.0.0.1:1234 - "GET /metrics HTTP/1.1" 500',
+        (),
+        None,
+    )
+    assert all(f.filter(rec_ok) for f in logger_acceso.filters) is False
+    assert all(f.filter(rec_err) for f in logger_acceso.filters) is True
+
+    # Si /metrics falla internamente, debe emitir un log ERROR de alerta.
+    app = FastAPI()
+    registrar_observabilidad(app, registry=CollectorRegistry(), proveedor_cache=list)
+
+    def _fallar_exportacion(_: Any) -> bytes:
+        raise RuntimeError("registro prometheus dañado")
+
+    monkeypatch.setattr(metricas_mod, "generate_latest", _fallar_exportacion)
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.get("/metrics")
+        assert res.status_code == 500
+
+    registros = [json.loads(linea) for linea in buffer.getvalue().splitlines() if linea.strip()]
+    alerta = next(r for r in registros if r.get("event") == "metrics_export_error")
+    assert alerta["level"] == "ERROR"
+    assert alerta["path"] == "/metrics"
+    assert alerta["error_type"] == "RuntimeError"
+    assert "registro prometheus dañado" in alerta["exception"]

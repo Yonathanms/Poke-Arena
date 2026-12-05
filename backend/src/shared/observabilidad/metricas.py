@@ -17,6 +17,10 @@ from prometheus_client.registry import Collector
 
 from src.shared.cache import obtener_metricas_cache_activas
 
+from .logging_app import obtener_logger
+
+logger_metricas = obtener_logger("metricas")
+
 BUCKETS_LATENCIA_HTTP: tuple[float, ...] = (
     0.005,
     0.01,
@@ -200,8 +204,25 @@ def registrar_observabilidad(
 
     @app.get(_RUTA_METRICAS, include_in_schema=False)
     async def exportar_metricas() -> Response:
-        return Response(
-            content=generate_latest(reg_efectivo),
-            media_type=CONTENT_TYPE_LATEST,
-            headers={"Cache-Control": "no-store"},
-        )
+        try:
+            return Response(
+                content=generate_latest(reg_efectivo),
+                media_type=CONTENT_TYPE_LATEST,
+                headers={"Cache-Control": "no-store"},
+            )
+        except Exception as exc:
+            logger_metricas.error(
+                "Fallo al exportar métricas Prometheus en /metrics",
+                exc_info=exc,
+                extra={
+                    "datos": {
+                        "event": "metrics_export_error",
+                        "method": "GET",
+                        "path": _RUTA_METRICAS,
+                        "status_code": 500,
+                        "status_class": "5xx",
+                        "error_type": type(exc).__name__,
+                    }
+                },
+            )
+            raise

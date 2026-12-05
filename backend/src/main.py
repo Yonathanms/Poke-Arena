@@ -35,6 +35,7 @@ from src.shared.http_module import registrar_errores
 from src.shared.observabilidad import (
     configurar_logging_consola,
     obtener_logger,
+    registrar_logging_http,
     registrar_observabilidad,
 )
 
@@ -110,6 +111,7 @@ def crear_app() -> FastAPI:
     )
     registrar_errores(app)
     configurar_logging_consola()
+    registrar_logging_http(app)
     if settings.METRICS_ENABLED:
         registrar_observabilidad(app)
     app.include_router(

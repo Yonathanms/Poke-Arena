@@ -8,7 +8,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from src.shared.observabilidad import obtener_logger
+from src.shared.observabilidad import obtener_correlation_id, obtener_logger
 
 MEDIA_TYPE = "application/problem+json"
 logger = obtener_logger("http.errores")
@@ -21,10 +21,18 @@ def problema(
     return HTTPException(status, {"code": codigo, "detail": mensaje}, headers)
 
 
+def _ruta_solicitud(request: Request) -> str:
+    ruta = request.scope.get("route")
+    plantilla = getattr(ruta, "path", None)
+    if isinstance(plantilla, str) and plantilla:
+        return plantilla
+    return request.url.path
+
+
 def _respuesta(
     status: int, codigo: str, mensaje: str, headers: dict[str, str] | None = None
 ) -> JSONResponse:
-    correlacion = str(uuid4())
+    correlacion = obtener_correlation_id() or str(uuid4())
     return JSONResponse(
         status_code=status,
         media_type=MEDIA_TYPE,
@@ -40,25 +48,72 @@ def _respuesta(
     )
 
 
-async def _http(_: Request, exc: Exception) -> JSONResponse:
+async def _http(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, StarletteHTTPException)
     detalle = exc.detail
     if isinstance(detalle, dict) and "code" in detalle and "detail" in detalle:
-        return _respuesta(
-            exc.status_code, detalle["code"], detalle["detail"], dict(exc.headers or {})
-        )
-    return _respuesta(
-        exc.status_code, "http_error", "La solicitud no se completó.", dict(exc.headers or {})
+        codigo = str(detalle["code"])
+        mensaje = str(detalle["detail"])
+    else:
+        codigo = "http_error"
+        mensaje = "La solicitud no se completó."
+
+    respuesta = _respuesta(exc.status_code, codigo, mensaje, dict(exc.headers or {}))
+    datos = {
+        "event": "http_error",
+        "error_code": codigo,
+        "method": request.method,
+        "path": _ruta_solicitud(request),
+        "status_code": exc.status_code,
+        "status_class": f"{exc.status_code // 100}xx",
+        "correlation_id": respuesta.headers["X-Correlation-ID"],
+    }
+    if exc.status_code >= 500:
+        logger.error("Error HTTP controlado de servidor", extra={"datos": datos})
+    elif exc.status_code >= 400:
+        logger.warning("Error HTTP controlado de cliente", extra={"datos": datos})
+    return respuesta
+
+
+async def _validacion(request: Request, exc: Exception) -> JSONResponse:
+    respuesta = _respuesta(
+        422, "solicitud_invalida", "Verifica los campos y encabezados requeridos."
     )
+    logger.warning(
+        "Error de validación de solicitud",
+        extra={
+            "datos": {
+                "event": "validation_error",
+                "error_code": "solicitud_invalida",
+                "method": request.method,
+                "path": _ruta_solicitud(request),
+                "status_code": 422,
+                "status_class": "4xx",
+                "correlation_id": respuesta.headers["X-Correlation-ID"],
+            }
+        },
+    )
+    return respuesta
 
 
-async def _validacion(_: Request, exc: Exception) -> JSONResponse:
-    return _respuesta(422, "solicitud_invalida", "Verifica los campos y encabezados requeridos.")
-
-
-async def _inesperado(_: Request, exc: Exception) -> JSONResponse:
+async def _inesperado(request: Request, exc: Exception) -> JSONResponse:
     respuesta = _respuesta(500, "error_interno", "La solicitud no se pudo completar.")
-    logger.error("Error HTTP inesperado. Correlación %s", respuesta.headers["X-Correlation-ID"])
+    logger.error(
+        "Error HTTP inesperado",
+        exc_info=exc,
+        extra={
+            "datos": {
+                "event": "unhandled_exception",
+                "error_code": "error_interno",
+                "error_type": type(exc).__name__,
+                "method": request.method,
+                "path": _ruta_solicitud(request),
+                "status_code": 500,
+                "status_class": "5xx",
+                "correlation_id": respuesta.headers["X-Correlation-ID"],
+            }
+        },
+    )
     return respuesta
 
 

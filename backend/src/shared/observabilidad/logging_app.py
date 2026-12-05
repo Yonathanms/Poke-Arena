@@ -8,11 +8,32 @@ con campos alineados a las etiquetas de Prometheus/Grafana (``method``, ``path``
 import json
 import logging
 import sys
+from contextvars import ContextVar, Token
 from datetime import UTC, datetime
 from typing import Any, TextIO
 
 NAMESPACE_LOGGER = "pokearena"
 NOMBRE_SERVICIO = "pokearena-api"
+
+_correlation_id_ctx: ContextVar[str | None] = ContextVar(
+    "pokearena_correlation_id",
+    default=None,
+)
+
+
+def obtener_correlation_id() -> str | None:
+    """Devuelve el correlation_id activo en el contexto de la solicitud actual."""
+    return _correlation_id_ctx.get()
+
+
+def establecer_correlation_id(valor: str | None) -> Token[str | None]:
+    """Asocia un correlation_id al contexto asíncrono actual."""
+    return _correlation_id_ctx.set(valor)
+
+
+def restaurar_correlation_id(token: Token[str | None]) -> None:
+    """Restaura el correlation_id previo al finalizar la solicitud."""
+    _correlation_id_ctx.reset(token)
 
 
 class JsonConsoleFormatter(logging.Formatter):
@@ -41,6 +62,10 @@ class JsonConsoleFormatter(logging.Formatter):
         if isinstance(datos, dict):
             payload.update(datos)
 
+        correlacion = _correlation_id_ctx.get()
+        if correlacion and "correlation_id" not in payload:
+            payload["correlation_id"] = correlacion
+
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
 
@@ -51,6 +76,21 @@ class JsonConsoleFormatter(logging.Formatter):
         encabezado = f"====[LOG | {record.levelname} | {etiqueta}]===="
         cuerpo = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
         return f"\n{encabezado}\n{cuerpo}"
+
+
+class _FiltroAccesoMetricas(logging.Filter):
+    """Oculta scrapes exitosos (200) de GET /metrics en uvicorn.access; deja pasar errores."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        mensaje = record.getMessage()
+        return not ('"GET /metrics ' in mensaje and " 200" in mensaje)
+
+
+def _silenciar_scrapes_metricas_ok() -> None:
+    """Aplica el filtro de /metrics sobre uvicorn.access sin duplicarlo."""
+    logger_acceso = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _FiltroAccesoMetricas) for f in logger_acceso.filters):
+        logger_acceso.addFilter(_FiltroAccesoMetricas())
 
 
 def configurar_logging_consola(
@@ -72,6 +112,7 @@ def configurar_logging_consola(
 
     logger_raiz.handlers.clear()
     logger_raiz.addHandler(handler)
+    _silenciar_scrapes_metricas_ok()
     return logger_raiz
 
 
