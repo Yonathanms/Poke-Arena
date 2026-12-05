@@ -1,6 +1,5 @@
 """Endpoints HTTP de Partidas protegidos por RBAC y ETag/304 (US 4)."""
 
-import logging
 from collections.abc import Awaitable, Callable
 
 from fastapi import APIRouter, Depends, Header, Request, Response
@@ -10,6 +9,7 @@ from src.modules.motor_juego.domain.modelos_partida import JugadorNoParticipaErr
 from src.shared.errores_rfc7807.respuestas import respuestas_documentadas
 from src.shared.http_etag import respuesta_no_modificada
 from src.shared.http_module import problema
+from src.shared.observabilidad import obtener_logger
 
 from ..domain.partida_model import (
     PartidaNoDisponibleError,
@@ -18,7 +18,7 @@ from ..domain.partida_model import (
 from ..services.partidas_service import PartidasService
 from .partidas_dtos import PartidaActivaDTO, VistaPartidaDTO
 
-logger = logging.getLogger(__name__)
+logger = obtener_logger("partidas_emparejamiento.partidas")
 
 
 def crear_router_partidas(
