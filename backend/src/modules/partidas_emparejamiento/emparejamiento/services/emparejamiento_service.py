@@ -1,7 +1,7 @@
 """Caso de uso de búsqueda de partida, heartbeat, cancelación y oferta de Bot (US 2 y US 3)."""
 
-import json
 import math
+from dataclasses import replace
 from typing import Any
 from uuid import uuid4
 
@@ -21,7 +21,7 @@ from src.modules.partidas_emparejamiento.partidas.domain.partida_model import (
 )
 from src.modules.partidas_emparejamiento.partidas.services.partidas_service import PartidasService
 from src.shared.cache import CachePort
-from src.shared.http_etag import coincide_if_none_match, generar_etag
+from src.shared.http_etag import coincide_if_none_match
 
 from ..domain.emparejamiento_model import (
     BusquedaActivaDuplicadaError,
@@ -41,12 +41,15 @@ from ..domain.emparejamiento_model import (
 )
 from ..ports.emparejamiento_ports import RepositorioEmparejamientoPort
 from .bot_service import ControladorBot
+from .cache_busqueda import (
+    clave_cache_busqueda,
+    generar_etag_busqueda,
+    serializar_busqueda_terminal,
+    validar_etag_terminal,
+)
 
-_TTL_BUSQUEDA_CACHE = 120
-
-
-def _clave_cache_busqueda(search_id: str) -> str:
-    return f"mm:v1:search:{search_id}:ver"
+_TTL_BUSQUEDA_TERMINAL = 120
+_UMBRAL_RELOJ_CLIENTE = 60
 
 
 class EmparejamientoService:
@@ -79,69 +82,52 @@ class EmparejamientoService:
         restante = max(0, math.ceil(self._bot_offer_seconds - busqueda.elapsed_seconds))
         return busqueda.elapsed_seconds >= self._bot_offer_seconds, restante
 
-    def _construir_etag(self, busqueda: BusquedaPartida, bot_disponible: bool) -> str:
-        return generar_etag(
-            "mm",
-            busqueda.id,
-            f"{busqueda.state_version}-{busqueda.status}-b{int(bot_disponible)}",
-        )
-
     def _a_resultado(
         self,
         busqueda: BusquedaPartida,
         *,
         created: bool = False,
-        not_modified: bool = False,
         warning_code: str | None = None,
         warning_detail: str | None = None,
     ) -> ResultadoBusqueda:
         bot_disponible, bot_restante = self._calcular_disponibilidad_bot(busqueda)
+        # React interpola la cuenta de 60 s. Con otro umbral, conservar el
+        # tiempo restante dentro del validador mientras siga cambiando.
+        segundos_bot = (
+            bot_restante
+            if bot_restante and self._bot_offer_seconds != _UMBRAL_RELOJ_CLIENTE
+            else None
+        )
         return ResultadoBusqueda(
             busqueda=busqueda,
             created=created,
-            not_modified=not_modified,
-            etag=self._construir_etag(busqueda, bot_disponible),
+            not_modified=False,
+            etag=generar_etag_busqueda(
+                busqueda.id,
+                busqueda.state_version,
+                busqueda.status,
+                bot_disponible=bot_disponible,
+                aviso=(warning_code, warning_detail),
+                segundos_bot=segundos_bot,
+            ),
             bot_offer_available=bot_disponible,
             bot_offer_in_seconds=bot_restante,
             warning_code=warning_code,
             warning_detail=warning_detail,
         )
 
-    def _serializar_busqueda(self, resultado: ResultadoBusqueda) -> dict[str, Any]:
-        b = resultado.busqueda
-        assert b is not None
-        return {
-            "search_id": b.id,
-            "status": b.status,
-            "context": b.context,
-            "deck_id": b.deck_id,
-            "elo_snapshot": b.elo_snapshot,
-            "match_id": b.match_id,
-            "elapsed_seconds": round(b.elapsed_seconds, 2),
-            "bot_offer_available": resultado.bot_offer_available,
-            "bot_offer_in_seconds": resultado.bot_offer_in_seconds,
-            "state_version": b.state_version,
-            "created_at": b.created_at.isoformat(),
-            "last_seen_at": b.last_seen_at.isoformat(),
-            "warning_code": resultado.warning_code,
-            "warning_detail": resultado.warning_detail,
-        }
-
     async def _publicar_cache_busqueda(self, resultado: ResultadoBusqueda) -> None:
-        if resultado.busqueda is None:
+        """Publica tras el commit. SEARCHING siempre se atiende desde PostgreSQL."""
+        busqueda = resultado.busqueda
+        if busqueda is None:
             return
-        payload = json.dumps({
-            "u": resultado.busqueda.user_id,
-            "s": resultado.busqueda.status,
-            "etag": resultado.etag,
-            "bot": resultado.bot_offer_available,
-            "dto": self._serializar_busqueda(resultado),
-        })
-        await self._cache.set(
-            _clave_cache_busqueda(resultado.busqueda.id),
-            payload,
-            _TTL_BUSQUEDA_CACHE,
-        )
+        payload = serializar_busqueda_terminal(busqueda, resultado.etag)
+        if payload is not None:
+            await self._cache.set(
+                clave_cache_busqueda(busqueda.user_id, busqueda.id),
+                payload,
+                _TTL_BUSQUEDA_TERMINAL,
+            )
 
     async def _publicar_expiradas_cache(self, expiradas: list[BusquedaPartida]) -> None:
         for item in expiradas:
@@ -370,26 +356,19 @@ class EmparejamientoService:
         if_none_match: str | None = None,
     ) -> ResultadoBusqueda:
         """Consulta estado de búsqueda; refresca heartbeat e intenta emparejar."""
-        cached_raw = await self._cache.get(_clave_cache_busqueda(search_id))
-        if cached_raw is not None:
-            try:
-                cached = json.loads(cached_raw)
-                if cached.get("u") != user_id:
-                    raise BusquedaNoEncontradaError("La búsqueda no existe.")
-                if (
-                    cached.get("s") != EstadoBusqueda.SEARCHING.value
-                    and coincide_if_none_match(if_none_match, str(cached.get("etag", "")))
-                ):
-                    return ResultadoBusqueda(
-                        busqueda=None,
-                        created=False,
-                        not_modified=True,
-                        etag=str(cached["etag"]),
-                        bot_offer_available=bool(cached.get("bot", False)),
-                        bot_offer_in_seconds=0,
-                    )
-            except (ValueError, TypeError, KeyError):
-                pass
+        # El wildcard pregunta por existencia. Resolverlo con la fila propia en SQL.
+        if if_none_match and if_none_match.strip(" \t") not in {"", "*"}:
+            raw = await self._cache.get(clave_cache_busqueda(user_id, search_id))
+            etag = validar_etag_terminal(raw, user_id, search_id)
+            if etag is not None and coincide_if_none_match(if_none_match, etag):
+                return ResultadoBusqueda(
+                    busqueda=None,
+                    created=False,
+                    not_modified=True,
+                    etag=etag,
+                    bot_offer_available=False,
+                    bot_offer_in_seconds=0,
+                )
 
         partida_creada: PartidaCreada | None = None
         expiradas_post: list[BusquedaPartida] = []
@@ -435,16 +414,9 @@ class EmparejamientoService:
         if partida_creada is not None:
             await self._partidas.registrar_version_cache_post_commit(partida_creada)
 
-        if warning_code is None and coincide_if_none_match(if_none_match, resultado.etag):
-            return ResultadoBusqueda(
-                busqueda=resultado.busqueda,
-                created=False,
-                not_modified=True,
-                etag=resultado.etag,
-                bot_offer_available=resultado.bot_offer_available,
-                bot_offer_in_seconds=resultado.bot_offer_in_seconds,
-            )
-        return resultado
+        return replace(
+            resultado, not_modified=coincide_if_none_match(if_none_match, resultado.etag)
+        )
 
     async def consultar_busqueda_actual(
         self,
@@ -491,16 +463,9 @@ class EmparejamientoService:
         if partida_creada is not None:
             await self._partidas.registrar_version_cache_post_commit(partida_creada)
 
-        if warning_code is None and coincide_if_none_match(if_none_match, resultado.etag):
-            return ResultadoBusqueda(
-                busqueda=resultado.busqueda,
-                created=False,
-                not_modified=True,
-                etag=resultado.etag,
-                bot_offer_available=resultado.bot_offer_available,
-                bot_offer_in_seconds=resultado.bot_offer_in_seconds,
-            )
-        return resultado
+        return replace(
+            resultado, not_modified=coincide_if_none_match(if_none_match, resultado.etag)
+        )
 
     async def cancelar_busqueda(self, user_id: str, search_id: str) -> ResultadoBusqueda:
         """Cancela atómicamente una búsqueda SEARCHING o rechaza si ya emparejó."""
