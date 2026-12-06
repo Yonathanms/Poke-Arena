@@ -16,7 +16,7 @@ Base inspeccionada: `feature/caching`, `cefd7d0`. Los cambios de ENV-7.1 en `res
 | Scripts de arranque | Requiere documentación. `manage.py dbs` puede crear recursos; `setup-dev` ejecuta aprovisionamiento legado | Sí | Nombres de servicios y recursos previos | Usar comandos explícitos para la actualización |
 | Migraciones 015–018 y guarda | Requiere autorización si hay revisiones pendientes; 017 ejecuta `DROP … CASCADE` | Sí | Esquema efectivo, rol migrador y dependencias de objetos | Inventariar primero y aprobar por separado si corresponde |
 | Permisos y datos | Requiere documentación y verificación externa | Reglas y operaciones versionadas; grants efectivos y datos permanecen locales | Cuenta Google, jugadores, decks, imágenes y ubicaciones | Reutilizar datos existentes; completar faltantes vía aplicación |
-| Generador de cartas | Requiere autorización de publicación de ENV-7.1. El generador del árbol de trabajo tiene guardas, rareza y lote | Archivo en Git, cambios ENV-7.1 y prueba focalizada pendientes | Sesión `PLATFORM_ADMIN` legítima y destino permitido | Demostrar con Crear Carta hasta que la versión revisada esté publicada |
+| Generador de cartas | ENV-7.1 aprobado para publicación en su auditoría final. 18 pruebas focalizadas aprobadas sin servicios reales | La versión histórica está en Git. El cambio ENV-7.1 y su prueba aún requieren un commit autorizado y la publicación de ese commit | Sesión `PLATFORM_ADMIN` legítima y destino permitido | Usar Crear Carta hasta que el commit autorizado esté disponible en la computadora de defensa |
 
 ## Estrategia verificada en código
 
