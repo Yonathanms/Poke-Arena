@@ -28,7 +28,7 @@ python manage.py install
 ```
 
 Este comando automatiza todo:
-* Usa el `.env` privado que ya exista. La plantilla `.env.example` dejó de versionarse en esta rama, por lo que un checkout nuevo necesita que el operador prepare la configuración privada antes de ejecutar el instalador.
+* Usa el `.env` privado que ya exista. La plantilla versionada `.env.example` enumera las variables. El operador proporciona los destinos y las credenciales por un canal privado.
 * Crea el entorno virtual de Python (`backend/.venv`) e instala los paquetes necesarios.
 * Descarga e instala los paquetes de Node.js en `frontend/`.
 
@@ -110,6 +110,10 @@ npm run dev
 
 ---
 
+## Buscar Partida con Redis
+
+Si la computadora ya ejecutaba Poké-Arena, seguir la [guía de actualización](backend/docs/MATCHMAKING_CACHE_SETUP.md) para conservar los datos y arrancar solo Redis. La [guía de pruebas y defensa](backend/docs/MATCHMAKING_CACHE_TEST_GUIDE.md) y el [registro de validación](backend/docs/MATCHMAKING_CACHE_VALIDATION.md) documentan cómo demostrar la estrategia y qué resultados se observaron.
+
 ## Comandos de Utilidad (`manage.py`)
 
 Todos estos comandos se ejecutan desde la raíz del proyecto (`Poke-Arena/`):
@@ -117,8 +121,8 @@ Todos estos comandos se ejecutan desde la raíz del proyecto (`Poke-Arena/`):
 | Comando | Descripción |
 | :--- | :--- |
 | **`python manage.py install`** | Instala dependencias de backend y frontend. Requiere configuración privada en un checkout nuevo. |
-| **`python manage.py env`** | Usa el `.env` existente o copia una plantilla local. Esta rama no versiona la plantilla. |
-| **`python manage.py dbs`** | Enciende PostgreSQL y MongoDB en Docker. |
+| **`python manage.py env`** | Usa el `.env` existente o copia la plantilla versionada. |
+| **`python manage.py dbs`** | Enciende PostgreSQL, MongoDB y Redis en Docker. Puede crear los recursos externos de los nombres predeterminados si faltan. |
 | **`python manage.py setup-dev`** | Aprovisionamiento legado con escrituras en PostgreSQL, MongoDB e Identidad LOCAL. |
 | **`python manage.py stop`** | Detiene los contenedores de Docker conservando los datos guardados. |
 | **`python manage.py clean`** | Comando destructivo legado: NO utilizar durante esta entrega. |
@@ -196,7 +200,7 @@ Se verificaron destinos exclusivos `/docker-entrypoint-initdb.d`, CMD/entrypoint
 
 ### Credenciales y rutas
 
-- En esta rama `.env.example` dejó de versionarse. `.env` en raíz es privado, ignorado por Git y debe tener permisos `0600`.
+- La plantilla `.env.example` está versionada. `.env` en raíz es privado, ignorado por Git y debe tener permisos `0600`.
 - Configuración central en `backend/src/shared/config.py`: el `.env` de raíz se localiza por la ruta del archivo, independientemente del directorio de ejecución. Variables del proceso tienen prioridad. `UPLOAD_DIR` relativo también se resuelve desde raíz, sin crear archivos al importar.
 - `DATABASE_URL` y `MONGO_URL` son obligatorias, se excluyen de representaciones/serialización ordinaria y sus valores no aparecen en errores de validación. Se mantienen como cadenas por compatibilidad con los consumidores existentes, incluido Alembic, que no se modificó.
 - La configuración de FastAPI requiere URLs explícitas. El aprovisionador legado `setup-dev` conserva valores fijos de desarrollo y queda fuera del procedimiento de CI-5. `DEBUG=false`, parámetros SQL ocultos y timeout de conexión configurable (`DB_CONNECT_TIMEOUT_SECONDS`, 1–60 segundos; valor inicial 5).
