@@ -71,7 +71,9 @@ mongodata/
 uploads/
 storage/
 media/
+logs/
 *.log
+*.jsonl
 
 # ==========================================
 # 5. IDEs y Sistema Operativo
@@ -121,3 +123,5 @@ prueba/
 
 
 /resources/images_cartas_mongo
+
+/docs/context

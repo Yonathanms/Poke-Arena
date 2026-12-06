@@ -1,6 +1,5 @@
 """Verificación criptográfica de Google ID tokens con claves públicas de Google."""
 
-import logging
 from asyncio import to_thread
 from functools import lru_cache
 
@@ -13,9 +12,11 @@ from jwt import (
     PyJWTError,
 )
 
+from src.shared.observabilidad import obtener_logger
+
 from ..domain.sesion_model import IdentidadInvalida, IdentidadNoDisponible
 
-logger = logging.getLogger(__name__)
+logger = obtener_logger("identidad.google_oidc")
 
 _GOOGLE_JWKS = "https://www.googleapis.com/oauth2/v3/certs"
 _EMISORES = ("https://accounts.google.com", "accounts.google.com")
