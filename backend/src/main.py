@@ -1,5 +1,9 @@
 """Punto de entrada FastAPI y composición de los módulos HTTP."""
 
+from src.shared.azure_keyvault import cargar_secretos_azure
+
+cargar_secretos_azure()
+
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from time import perf_counter
