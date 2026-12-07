@@ -1,6 +1,5 @@
 """Endpoint HTTP GET /player/cards — colección de cartas del jugador."""
 
-import logging
 from collections.abc import Awaitable, Callable
 
 from fastapi import APIRouter, Depends
@@ -9,10 +8,11 @@ from pydantic import BaseModel
 from src.modules.identidad.gestion_sesiones.domain.sesion_model import Principal
 from src.shared.errores_rfc7807.respuestas import respuestas_documentadas
 from src.shared.http_module import problema
+from src.shared.observabilidad import obtener_logger
 
 from ..services.paquete_inicial_service import ColeccionJugadorService
 
-logger = logging.getLogger(__name__)
+logger = obtener_logger("jugadores.coleccion")
 
 
 class PlayerCardDTO(BaseModel):

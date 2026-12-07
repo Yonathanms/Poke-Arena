@@ -6,6 +6,7 @@ cargar_secretos_azure()
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from time import perf_counter
 from typing import Any
 
 from fastapi import FastAPI, status
@@ -35,6 +36,14 @@ from src.modules.partidas_emparejamiento.partidas_emparejamiento_module import (
 from src.shared.cache import close_cache, get_cache
 from src.shared.config import get_settings
 from src.shared.http_module import registrar_errores
+from src.shared.observabilidad import (
+    configurar_logging,
+    obtener_logger,
+    registrar_logging_http,
+    registrar_observabilidad,
+)
+
+logger_health = obtener_logger("health")
 
 
 @asynccontextmanager
@@ -104,7 +113,24 @@ def crear_app() -> FastAPI:
         allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "If-None-Match"],
         expose_headers=["X-Correlation-ID", "Retry-After", "ETag", "X-Match-ID"],
     )
+    # --- Estrategia transversal de manejo de errores y observabilidad (Sprint 4) ---
+    # 1) Handlers globales RFC 7807 (4xx/422/500) con mensajes seguros y correlation_id.
     registrar_errores(app)
+    # 2) Configura el logger JSON (consola, archivo rotativo en LOG_DIR o ambos según .env).
+    configurar_logging(
+        salida=settings.LOG_OUTPUT,
+        nivel=settings.LOG_LEVEL,
+        log_dir=settings.LOG_DIR,
+        archivo=settings.LOG_FILE_NAME,
+        max_bytes=settings.LOG_MAX_BYTES,
+        backup_count=settings.LOG_BACKUP_COUNT,
+        pretty_console=settings.LOG_CONSOLE_PRETTY,
+    )
+    # 3) Middleware ASGI que genera/propaga X-Correlation-ID y registra cada request HTTP.
+    registrar_logging_http(app)
+    # 4) Middleware Prometheus + endpoint GET /metrics (RPS, latencia, cache hit-rate).
+    if settings.METRICS_ENABLED:
+        registrar_observabilidad(app)
     app.include_router(
         identidad_module.crear_router_identidad(provisionar_google), prefix=settings.API_V1_PREFIX
     )
@@ -148,7 +174,9 @@ async def health_check() -> dict[str, Any]:
     """Prueba motores y caché sin exponer diagnósticos ni secretos de conexión."""
     from src.database.postgresql.connection import engine
 
+    inicio = perf_counter()
     settings = get_settings()
+    ruta_health = f"{settings.API_V1_PREFIX}/health"
     health_status: dict[str, Any] = {
         "status": "healthy",
         "environment": settings.ENVIRONMENT,
@@ -159,25 +187,82 @@ async def health_check() -> dict[str, Any]:
         async with engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
         health_status["databases"]["postgres"] = "connected"
-    except Exception:
+    except Exception as exc:
         health_status["status"] = "degraded"
         health_status["databases"]["postgres"] = "error: conexión PostgreSQL no disponible"
+        logger_health.error(
+            "Fallo de conexión a PostgreSQL durante health check",
+            extra={
+                "datos": {
+                    "event": "health_dependency_error",
+                    "dependency": "postgres",
+                    "error_type": type(exc).__name__,
+                    "method": "GET",
+                    "path": ruta_health,
+                }
+            },
+        )
 
     try:
         mongo_db = get_mongo_db()
         await mongo_db.command("ping")
         health_status["databases"]["mongodb"] = "connected"
-    except Exception:
+    except Exception as exc:
         health_status["status"] = "degraded"
         health_status["databases"]["mongodb"] = "error: conexión MongoDB no disponible"
+        logger_health.error(
+            "Fallo de conexión a MongoDB durante health check",
+            extra={
+                "datos": {
+                    "event": "health_dependency_error",
+                    "dependency": "mongodb",
+                    "error_type": type(exc).__name__,
+                    "method": "GET",
+                    "path": ruta_health,
+                }
+            },
+        )
 
     if settings.REDIS_URL:
         redis_ok = await get_cache().ping()
         health_status["cache"] = (
             "redis: connected" if redis_ok else "redis: unavailable (fail-open)"
         )
+        if not redis_ok:
+            logger_health.warning(
+                "Redis no disponible durante health check (fail-open activo)",
+                extra={
+                    "datos": {
+                        "event": "health_dependency_degraded",
+                        "dependency": "redis",
+                        "method": "GET",
+                        "path": ruta_health,
+                    }
+                },
+            )
     else:
         health_status["cache"] = "memory"
+
+    duracion_ms = round((perf_counter() - inicio) * 1000, 2)
+    evento_health = (
+        "health_check_ok" if health_status["status"] == "healthy" else "health_check_degraded"
+    )
+
+    # Estos datos contemplan información similar a la que muestra grafana.
+    datos_resumen: dict[str, Any] = {
+        "event": evento_health,
+        "method": "GET",
+        "path": ruta_health,
+        "status_code": status.HTTP_200_OK,
+        "status_class": "2xx",
+        "duration_ms": duracion_ms,
+        "health_status": health_status["status"],
+        "cache": health_status["cache"],
+    }
+    if health_status["status"] == "healthy":
+        logger_health.info("Health check completado", extra={"datos": datos_resumen})
+    else:
+        logger_health.warning("Health check degradado", extra={"datos": datos_resumen})
 
     return health_status
 

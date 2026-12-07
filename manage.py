@@ -400,6 +400,48 @@ def cmd_status(_args: argparse.Namespace) -> None:
     run_cmd(["docker", "compose", "ps"])
 
 
+def cmd_obs_up(_args: argparse.Namespace) -> None:
+    """Inicia el stack aislado de observabilidad (Prometheus :9090 y Grafana :3001)."""
+    print("\n[Observabilidad] Iniciando Prometheus (:9090) y Grafana (:3001)...")
+    run_cmd(["docker", "compose", "-f", "docker-compose.observability.yml", "up", "-d"])
+    print("\n  • Prometheus : http://localhost:9090 (Targets: /targets)")
+    print("  • Grafana    : http://localhost:3001 (usuario: admin / pass: pokearena_obs)")
+
+
+def cmd_obs_down(_args: argparse.Namespace) -> None:
+    """Detiene Prometheus y Grafana conservando los volúmenes de datos."""
+    print("\n[Observabilidad] Deteniendo Prometheus y Grafana...")
+    run_cmd(["docker", "compose", "-f", "docker-compose.observability.yml", "down"])
+
+
+def cmd_obs_status(_args: argparse.Namespace) -> None:
+    """Muestra el estado de los contenedores del stack de observabilidad."""
+    run_cmd(["docker", "compose", "-f", "docker-compose.observability.yml", "ps"])
+
+
+def cmd_obs_traffic(args: argparse.Namespace) -> None:
+    """Ejecuta el simulador de tráfico de solo lectura para poblar gráficas en Grafana."""
+    py = get_backend_python()
+    script = ROOT_DIR / "resources" / "scripts" / "simular_trafico_metricas.py"
+    cmd = [
+        str(py),
+        str(script),
+        "--url",
+        str(args.url),
+        "--duration",
+        str(args.duration),
+        "--concurrency",
+        str(args.concurrency),
+        "--delay-ms",
+        str(args.delay_ms),
+    ]
+    if getattr(args, "token", None):
+        cmd.extend(["--token", str(args.token)])
+    if getattr(args, "include_404", False):
+        cmd.append("--include-404")
+    run_cmd(cmd, cwd=ROOT_DIR)
+
+
 def cmd_dev_backend(_args: argparse.Namespace) -> None:
     """Inicia el servidor FastAPI en local con recarga en vivo (:8000)."""
     py = get_backend_python()
@@ -491,6 +533,9 @@ Comandos habituales:
   python manage.py dbs                # Inicia Postgres y MongoDB en Docker
   python manage.py dev-backend        # Corre la API FastAPI en local (:8000)
   python manage.py dev-frontend       # Corre React / Vite en local (:5173)
+  python manage.py obs-up             # Inicia Prometheus (:9090) y Grafana (:3001)
+  python manage.py obs-traffic        # Genera tráfico de solo lectura para Grafana
+  python manage.py obs-down           # Detiene Prometheus y Grafana
   python manage.py poblar-tipos       # Puebla o actualiza tablas catalog_card_types y catalog_card_rarities
   python manage.py generar_cartas 25  # Ensambla arte 5:7 e inyecta N cartas en la base de datos
   python manage.py dump-images        # Vuelca las imágenes de cartas de MongoDB GridFS a disco
@@ -523,6 +568,21 @@ Comandos habituales:
     sub_clean.set_defaults(func=cmd_clean)
 
     sub.add_parser("status", aliases=["ps"], help="Estado de contenedores").set_defaults(func=cmd_status)
+    sub.add_parser("obs-up", help="Inicia Prometheus (:9090) y Grafana (:3001)").set_defaults(func=cmd_obs_up)
+    sub.add_parser("obs-down", help="Detiene Prometheus y Grafana").set_defaults(func=cmd_obs_down)
+    sub.add_parser("obs-status", help="Estado del stack de observabilidad").set_defaults(func=cmd_obs_status)
+
+    sub_obs_traffic = sub.add_parser(
+        "obs-traffic",
+        help="Genera tráfico HTTP de solo lectura para observar métricas en Grafana",
+    )
+    sub_obs_traffic.add_argument("--url", default="http://127.0.0.1:8000", help="URL base de la API")
+    sub_obs_traffic.add_argument("--duration", type=int, default=30, help="Duración en segundos (default: 30)")
+    sub_obs_traffic.add_argument("--concurrency", type=int, default=4, help="Workers concurrentes (default: 4)")
+    sub_obs_traffic.add_argument("--delay-ms", type=int, default=150, help="Pausa entre requests en ms (default: 150)")
+    sub_obs_traffic.add_argument("--token", default=None, help="Token Bearer opcional")
+    sub_obs_traffic.add_argument("--include-404", action="store_true", help="Incluye sondas 404")
+    sub_obs_traffic.set_defaults(func=cmd_obs_traffic)
     sub.add_parser("dev-backend", aliases=["backend", "api"], help="Corre FastAPI local").set_defaults(func=cmd_dev_backend)
     sub.add_parser("dev-frontend", aliases=["frontend", "front"], help="Corre Vite local").set_defaults(func=cmd_dev_frontend)
     sub.add_parser("lint", help="Corre Ruff y Mypy").set_defaults(func=cmd_lint)

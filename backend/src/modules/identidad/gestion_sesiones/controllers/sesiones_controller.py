@@ -1,6 +1,5 @@
 """Intercambio OIDC y dependencias de autenticación de plataforma."""
 
-import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
@@ -15,6 +14,7 @@ from src.shared.http_module import (
     respuestas_documentadas,
     token_plataforma,
 )
+from src.shared.observabilidad import obtener_logger
 from src.shared.validacion.cuerpo import CuerpoExcesivo, flujo_acotado
 
 from ..domain.sesion_model import (
@@ -28,7 +28,7 @@ from ..domain.sesion_model import (
 )
 from ..services.sesiones_service import Sesiones
 
-logger = logging.getLogger(__name__)
+logger = obtener_logger("identidad.sesiones")
 
 
 def _conflicto_identidad(status: Literal[403, 409]) -> HTTPException:

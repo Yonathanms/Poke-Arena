@@ -1,6 +1,5 @@
 """Endpoints HTTP de Emparejamiento y oferta de Bot protegidos por RBAC (US 2 y US 3)."""
 
-import logging
 from collections.abc import Awaitable, Callable
 
 from fastapi import APIRouter, Depends, Header, Request, Response
@@ -9,6 +8,7 @@ from src.modules.identidad.gestion_sesiones.domain.sesion_model import Principal
 from src.shared.errores_rfc7807.respuestas import respuestas_documentadas
 from src.shared.http_etag import respuesta_no_modificada
 from src.shared.http_module import problema
+from src.shared.observabilidad import obtener_logger
 
 from ..domain.emparejamiento_model import (
     BotCatalogoInsuficienteError,
@@ -27,7 +27,7 @@ from ..domain.emparejamiento_model import (
 from ..services.emparejamiento_service import EmparejamientoService
 from .emparejamiento_dtos import BusquedaPartidaDTO, IniciarBusquedaRequest
 
-logger = logging.getLogger(__name__)
+logger = obtener_logger("partidas_emparejamiento.emparejamiento")
 
 
 def _a_dto(resultado: ResultadoBusqueda) -> BusquedaPartidaDTO:

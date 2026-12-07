@@ -1,6 +1,11 @@
 """Utilidades HTTP condicionales ETag / If-None-Match / 304 Not Modified (RFC 9110, ADR-003)."""
 
+import re
+
 from fastapi import Response
+
+# Gramática RFC 9110 para parsear ETags en If-None-Match (fuertes "..." o débiles W/"...").
+_MIEMBRO_ETAG = re.compile(r'[ \t]*(?:((?:W/)?"[\x21\x23-\x7e\x80-\xff]*")[ \t]*)?(,|\Z)')
 
 
 def generar_etag(
@@ -8,33 +13,40 @@ def generar_etag(
     recurso_id: str,
     version: int | str,
     sufijo: str | None = None,
+    *,
+    debil: bool = False,
 ) -> str:
-    """Construye un ETag entrecomillado fuerte basado en recurso y versión monotónica."""
+    """Construye un validador fuerte o débil para la representación versionada."""
     base = f"{prefijo}-{recurso_id}-v{version}"
     if sufijo:
         base = f"{base}-{sufijo}"
-    return f'"{base}"'
-
-
-def _normalizar_etiqueta(etiqueta: str) -> str:
-    limpia = etiqueta.strip()
-    if limpia.startswith("W/"):
-        limpia = limpia[2:].strip()
-    return limpia
+    return f'W/"{base}"' if debil else f'"{base}"'
 
 
 def coincide_if_none_match(header: str | None, etag: str) -> bool:
     """Evalúa si la cabecera If-None-Match coincide con el ETag vigente según RFC 9110."""
-    if not header or not header.strip():
+    if not header:
         return False
-    objetivo = _normalizar_etiqueta(etag)
-    for candidato in header.split(","):
-        normalizado = _normalizar_etiqueta(candidato)
-        if not normalizado:
-            continue
-        if normalizado == "*" or normalizado == objetivo:
-            return True
-    return False
+    if header.strip(" \t") == "*":
+        return True
+
+    # Según RFC 9110, If-None-Match usa comparación débil (ignora el prefijo "W/").
+    # Parsear toda la cabecera con regex evita fallos si una etiqueta contiene comas internas
+    # y rechaza encabezados malformados devolviendo False (nunca da un 304 indebido).
+    objetivo = etag.removeprefix("W/")
+    coincide = False
+    posicion = 0
+    while posicion < len(header):
+        miembro = _MIEMBRO_ETAG.match(header, posicion)
+        if miembro is None:
+            return False
+        etiqueta, separador = miembro.groups()
+        if etiqueta and etiqueta.removeprefix("W/") == objetivo:
+            coincide = True
+        if not separador:
+            break
+        posicion = miembro.end()
+    return coincide
 
 
 def respuesta_no_modificada(

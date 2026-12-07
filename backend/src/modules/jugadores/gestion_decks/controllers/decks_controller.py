@@ -1,6 +1,5 @@
 """Endpoints HTTP para creación y listado de decks del jugador."""
 
-import logging
 from collections.abc import Awaitable, Callable
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -8,6 +7,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from src.modules.identidad.gestion_sesiones.domain.sesion_model import Principal
 from src.shared.errores_rfc7807.respuestas import respuestas_documentadas
 from src.shared.http_module import problema
+from src.shared.observabilidad import obtener_logger
 
 from ..domain.deck_model import (
     DeckCartasNoPertenecen,
@@ -21,7 +21,7 @@ from ..domain.deck_model import (
 from ..services.decks_service import DecksService
 from .decks_dtos import CrearDeckRequest, DeckDetalleDTO, DeckResumenDTO, EditarDeckRequest
 
-logger = logging.getLogger(__name__)
+logger = obtener_logger("jugadores.decks")
 
 
 def crear_router_decks(
