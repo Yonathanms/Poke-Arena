@@ -32,6 +32,8 @@ def _ruta_solicitud(request: Request) -> str:
 def _respuesta(
     status: int, codigo: str, mensaje: str, headers: dict[str, str] | None = None
 ) -> JSONResponse:
+    # Construye una respuesta de error estándar RFC 7807 (application/problem+json).
+    # Reutiliza el correlation_id del middleware para que el cliente y los logs compartan el ID.
     correlacion = obtener_correlation_id() or str(uuid4())
     return JSONResponse(
         status_code=status,
@@ -49,6 +51,8 @@ def _respuesta(
 
 
 async def _http(request: Request, exc: Exception) -> JSONResponse:
+    # Handler para errores controlados de negocio/HTTP (400, 401, 403, 404, 409, etc.).
+    # Registra WARNING en errores de cliente (4xx) y ERROR en fallos de servidor (5xx).
     assert isinstance(exc, StarletteHTTPException)
     detalle = exc.detail
     if isinstance(detalle, dict) and "code" in detalle and "detail" in detalle:
@@ -76,6 +80,8 @@ async def _http(request: Request, exc: Exception) -> JSONResponse:
 
 
 async def _validacion(request: Request, exc: Exception) -> JSONResponse:
+    # Handler para errores de validación de Pydantic/FastAPI (422): oculta detalles internos
+    # del esquema/payload y devuelve un mensaje seguro al cliente mientras registra WARNING.
     respuesta = _respuesta(
         422, "solicitud_invalida", "Verifica los campos y encabezados requeridos."
     )
@@ -97,6 +103,8 @@ async def _validacion(request: Request, exc: Exception) -> JSONResponse:
 
 
 async def _inesperado(request: Request, exc: Exception) -> JSONResponse:
+    # Red de seguridad global (catch-all 500): nunca filtra stacktraces ni secretos al cliente,
+    # pero sí registra el stacktrace completo (exc_info=exc) y correlation_id en el log del backend.
     respuesta = _respuesta(500, "error_interno", "La solicitud no se pudo completar.")
     logger.error(
         "Error HTTP inesperado",

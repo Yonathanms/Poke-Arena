@@ -46,7 +46,8 @@ from src.modules.partidas_emparejamiento.partidas.domain.partida_model import (
     ParticipantePartidaInput,
 )
 from src.modules.partidas_emparejamiento.partidas.services.partidas_service import PartidasService
-from src.shared.cache import CachePort, InMemoryCacheAdapter, RedisCacheAdapter
+from src.shared.cache import CachePort, InMemoryCacheAdapter
+from src.shared.cache.redis_cache import RedisCacheAdapter
 from src.shared.http_etag import coincide_if_none_match
 
 

@@ -19,7 +19,8 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from src.modules.partidas_emparejamiento.emparejamiento.services.emparejamiento_service import (
     EmparejamientoService,
 )
-from src.shared.cache import CachePort, InMemoryCacheAdapter, RedisCacheAdapter
+from src.shared.cache import CachePort, InMemoryCacheAdapter
+from src.shared.cache.redis_cache import RedisCacheAdapter
 
 from .test_matchmaking_cache import Arnes, busqueda_prueba, cliente_prueba
 

@@ -109,7 +109,10 @@ def crear_app() -> FastAPI:
         allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "If-None-Match"],
         expose_headers=["X-Correlation-ID", "Retry-After", "ETag", "X-Match-ID"],
     )
+    # --- Estrategia transversal de manejo de errores y observabilidad (Sprint 4) ---
+    # 1) Handlers globales RFC 7807 (4xx/422/500) con mensajes seguros y correlation_id.
     registrar_errores(app)
+    # 2) Configura el logger JSON (consola, archivo rotativo en LOG_DIR o ambos según .env).
     configurar_logging(
         salida=settings.LOG_OUTPUT,
         nivel=settings.LOG_LEVEL,
@@ -119,7 +122,9 @@ def crear_app() -> FastAPI:
         backup_count=settings.LOG_BACKUP_COUNT,
         pretty_console=settings.LOG_CONSOLE_PRETTY,
     )
+    # 3) Middleware ASGI que genera/propaga X-Correlation-ID y registra cada request HTTP.
     registrar_logging_http(app)
+    # 4) Middleware Prometheus + endpoint GET /metrics (RPS, latencia, cache hit-rate).
     if settings.METRICS_ENABLED:
         registrar_observabilidad(app)
     app.include_router(

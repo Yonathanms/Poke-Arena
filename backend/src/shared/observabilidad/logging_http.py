@@ -18,7 +18,9 @@ from .logging_app import (
     restaurar_correlation_id,
 )
 
+# Excluye /metrics del logging HTTP para evitar ruido por el scraping periódico de Prometheus.
 _RUTA_EXCLUIDA = "/metrics"
+# Valida X-Correlation-ID entrante (alfanumérico seguro) para prevenir inyección en logs.
 _PATRON_CORRELACION = r"^[A-Za-z0-9._-]{1,64}$"
 
 logger_http = obtener_logger("http")
@@ -58,17 +60,21 @@ class LoggingHttpMiddleware:
         self._ruta_excluida = ruta_excluida
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        # Ignora eventos no-HTTP (lifespan/websockets) y el endpoint interno /metrics.
         if scope.get("type") != "http" or scope.get("path") == self._ruta_excluida:
             await self._app(scope, receive, send)
             return
 
         metodo = str(scope.get("method", "UNKNOWN")).upper()
+        # Reutiliza el correlation_id si el cliente envió uno válido; si no, genera un UUID.
         correlacion = _extraer_correlation_id(scope)
         token = establecer_correlation_id(correlacion)
         inicio = perf_counter()
         status_code = 500
 
         async def _send_wrapper(message: dict[str, Any]) -> None:
+            # Intercepta el inicio de la respuesta ASGI para leer el código HTTP real y
+            # devolver X-Correlation-ID al cliente (trazabilidad de extremo a extremo).
             nonlocal status_code
             if message.get("type") == "http.response.start":
                 status_code = int(message.get("status", 500))
@@ -82,6 +88,8 @@ class LoggingHttpMiddleware:
         try:
             await self._app(scope, receive, _send_wrapper)
         finally:
+            # Se ejecuta siempre (incluso si hay excepción) para registrar duración y severidad:
+            # >=500 -> ERROR, >=400 -> WARNING, 2xx/3xx -> INFO.
             duracion_ms = round(max(0.0, perf_counter() - inicio) * 1000, 2)
             ruta = _resolver_ruta(scope)
             clase = _clase_estado(status_code)
@@ -100,6 +108,7 @@ class LoggingHttpMiddleware:
                 logger_http.warning("Solicitud HTTP rechazada", extra={"datos": datos})
             else:
                 logger_http.info("Solicitud HTTP completada", extra={"datos": datos})
+            # Limpia el ContextVar al terminar el request para evitar fugas entre peticiones.
             restaurar_correlation_id(token)
 
 
