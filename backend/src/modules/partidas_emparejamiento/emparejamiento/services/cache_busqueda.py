@@ -8,6 +8,8 @@ from src.shared.http_etag import generar_etag
 
 from ..domain.emparejamiento_model import BusquedaPartida
 
+# Prefijo versionado ("v2") en Redis: si cambia el formato en el futuro no colisiona con claves
+# viejas. Solo se cachean estados terminales porque SEARCHING siempre depende del heartbeat en SQL.
 _NAMESPACE_BUSQUEDA_TERMINAL = "mm:v2:terminal"
 _ESTADOS_TERMINALES = frozenset({
     EstadoBusqueda.MATCHED,
@@ -18,6 +20,7 @@ _CAMPOS_ENTRADA = {"user_id", "search_id", "status", "version", "etag"}
 
 
 def clave_cache_busqueda(user_id: str, search_id: str) -> str:
+    # Incluye user_id en la clave para aislar por propietario y evitar colisiones entre jugadores.
     return f"{_NAMESPACE_BUSQUEDA_TERMINAL}:u:{user_id}:s:{search_id}"
 
 
@@ -37,11 +40,14 @@ def generar_etag_busqueda(
         sufijo = f"{sufijo}-w{huella}"
     if segundos_bot is not None:
         sufijo = f"{sufijo}-t{segundos_bot}"
+    # Usa ETag débil (W/"...") porque el tiempo transcurrido cambia cada segundo en el reloj
+    # del frontend, pero el estado semántico de la búsqueda sigue siendo equivalente.
     return generar_etag("mm2", search_id, version, sufijo, debil=True)
 
 
 def serializar_busqueda_terminal(busqueda: BusquedaPartida, etag: str) -> str | None:
     """Los estados terminales son definitivos en la máquina de estados actual."""
+    # Si la búsqueda aún está en SEARCHING devuelve None para NO escribirla en Redis.
     if busqueda.status not in _ESTADOS_TERMINALES:
         return None
     return json.dumps({
@@ -55,6 +61,8 @@ def serializar_busqueda_terminal(busqueda: BusquedaPartida, etag: str) -> str | 
 
 def validar_etag_terminal(raw: str | None, user_id: str, search_id: str) -> str | None:
     """Una entrada incompatible se trata como miss y se revalida en SQL."""
+    # Validación defensiva: si Redis tiene JSON corrupto, esquema distinto, otro dueño o un ETag
+    # que no coincide al recomputarlo, descarta la entrada (miss) y cae con seguridad a PostgreSQL.
     if raw is None:
         return None
     try:

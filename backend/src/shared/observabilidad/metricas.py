@@ -21,6 +21,7 @@ from .logging_app import obtener_logger
 
 logger_metricas = obtener_logger("metricas")
 
+# Rangos (en segundos) del histograma de latencia HTTP usados por Grafana para calcular p50/p95/p99.
 BUCKETS_LATENCIA_HTTP: tuple[float, ...] = (
     0.005,
     0.01,
@@ -46,6 +47,9 @@ class _ColectorMetricasCache(Collector):
         self._proveedor = proveedor
 
     def collect(self) -> Iterator[CounterMetricFamily]:
+        # Colector personalizado de Prometheus: cada vez que Prometheus consulta /metrics,
+        # lee los contadores en memoria del adaptador de caché activo (Redis o InMemory) sin
+        # abrir conexiones extra ni generar tráfico hacia Redis.
         acumulado: dict[str, dict[str, int]] = {}
         for snap in self._proveedor():
             backend = str(snap.get("backend", "unknown"))
@@ -84,12 +88,14 @@ class _MetricasHttp:
     """Agrupa instrumentos Prometheus vinculados a un CollectorRegistry específico."""
 
     def __init__(self, registry: CollectorRegistry) -> None:
+        # 1) Counter: total acumulado de peticiones (permite calcular RPS y tasa de error 5xx).
         self.requests_total = Counter(
             "pokearena_http_requests_total",
             "Total de solicitudes HTTP procesadas por la API.",
             labelnames=("method", "path", "status_code", "status_class"),
             registry=registry,
         )
+        # 2) Histogram: tiempos de respuesta por bucket (permite calcular latencias p50/p95/p99).
         self.request_duration = Histogram(
             "pokearena_http_request_duration_seconds",
             "Duración en segundos de las solicitudes HTTP procesadas por la API.",
@@ -97,6 +103,7 @@ class _MetricasHttp:
             buckets=BUCKETS_LATENCIA_HTTP,
             registry=registry,
         )
+        # 3) Gauge: sube al entrar una petición y baja al salir (requests concurrentes en vuelo).
         self.requests_in_progress = Gauge(
             "pokearena_http_requests_in_progress",
             "Solicitudes HTTP en curso dentro de la API.",
@@ -107,6 +114,8 @@ class _MetricasHttp:
 
 def _resolver_ruta(scope: dict[str, Any]) -> str:
     """Resuelve la plantilla de ruta para acotar cardinalidad en Prometheus."""
+    # Usa "/content/cards/{card_id}" en vez de "/content/cards/uuid-real" para evitar explosión
+    # de series temporales distintas por cada ID en Prometheus.
     ruta = scope.get("route")
     plantilla = getattr(ruta, "path", None)
     if isinstance(plantilla, str) and plantilla:
@@ -202,6 +211,8 @@ def registrar_observabilidad(
 
     app.add_middleware(ObservabilidadHttpMiddleware, metricas=metricas)
 
+    # Expone GET /metrics en formato de texto Prometheus (oculto en Swagger/OpenAPI).
+    # El contenedor de Prometheus hace scraping de este endpoint cada 5 segundos.
     @app.get(_RUTA_METRICAS, include_in_schema=False)
     async def exportar_metricas() -> Response:
         try:

@@ -48,6 +48,7 @@ from .cache_busqueda import (
     validar_etag_terminal,
 )
 
+# TTL de 120s para entradas terminales en Redis (MATCHED/CANCELLED/EXPIRED) tras el commit SQL.
 _TTL_BUSQUEDA_TERMINAL = 120
 _UMBRAL_RELOJ_CLIENTE = 60
 
@@ -118,9 +119,12 @@ class EmparejamientoService:
 
     async def _publicar_cache_busqueda(self, resultado: ResultadoBusqueda) -> None:
         """Publica tras el commit. SEARCHING siempre se atiende desde PostgreSQL."""
+        # Se invoca SIEMPRE fuera de la transacción SQL (post-commit) para que Redis nunca
+        # publique un estado que luego haga rollback en PostgreSQL.
         busqueda = resultado.busqueda
         if busqueda is None:
             return
+        # Solo serializa si la búsqueda ya alcanzó un estado terminal (MATCHED/CANCELLED/EXPIRED).
         payload = serializar_busqueda_terminal(busqueda, resultado.etag)
         if payload is not None:
             await self._cache.set(
@@ -356,7 +360,10 @@ class EmparejamientoService:
         if_none_match: str | None = None,
     ) -> ResultadoBusqueda:
         """Consulta estado de búsqueda; refresca heartbeat e intenta emparejar."""
-        # El wildcard pregunta por existencia. Resolverlo con la fila propia en SQL.
+        # --- Ruta rápida Cache-Aside (solo para estados terminales + If-None-Match) ---
+        # Si el cliente envía un ETag concreto (no wildcard "*"), consulta primero Redis.
+        # Si coincide con una búsqueda terminal cacheada, responde 304 Not Modified sin abrir
+        # conexión ni transacción en PostgreSQL. Si hay miss o Redis falla (Fail-Open), sigue a SQL.
         if if_none_match and if_none_match.strip(" \t") not in {"", "*"}:
             raw = await self._cache.get(clave_cache_busqueda(user_id, search_id))
             etag = validar_etag_terminal(raw, user_id, search_id)
@@ -409,6 +416,8 @@ class EmparejamientoService:
             warning_code=warning_code,
             warning_detail=warning_detail,
         )
+        # Publicación post-commit: guarda en Redis las búsquedas expiradas o terminales recién
+        # confirmadas y devuelve 304 Not Modified si el ETag actual coincide con If-None-Match.
         await self._publicar_expiradas_cache(expiradas_post)
         await self._publicar_cache_busqueda(resultado)
         if partida_creada is not None:

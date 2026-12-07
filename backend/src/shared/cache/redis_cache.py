@@ -18,6 +18,8 @@ class RedisCacheAdapter:
         timeout_seconds: float = 0.15,
         client: Redis | None = None,
     ) -> None:
+        # Configuración estricta Fail-Open: timeouts cortos (150 ms) y sin reintentos bloqueantes.
+        # Si Redis se cae o tarda demasiado, el request no se cuelga: cae con elegancia a SQL.
         self._timeout = timeout_seconds
         self._client: Redis = (
             client
@@ -31,6 +33,7 @@ class RedisCacheAdapter:
                 health_check_interval=0,
             )
         )
+        # Contadores locales en memoria que lee Prometheus/Grafana en GET /metrics (hit-rate).
         self._hits = 0
         self._misses = 0
         self._errors = 0
@@ -46,10 +49,13 @@ class RedisCacheAdapter:
         }
 
     def _registrar_fallo(self, operacion: str, exc: Exception) -> None:
+        # Incrementa el contador de errores Fail-Open y emite WARNING sin tumbar la petición HTTP.
         self._errors += 1
         logger.warning("cache_redis_fail_open op=%s error=%s", operacion, type(exc).__name__)
 
     async def get(self, key: str) -> str | None:
+        # En fallo de red, timeout o bytes inválidos (UnicodeDecodeError), retorna None (miss)
+        # para que el servicio consulte PostgreSQL como fuente de verdad.
         try:
             valor = await asyncio.wait_for(self._client.get(key), timeout=self._timeout)
         except (RedisError, TimeoutError, OSError, UnicodeDecodeError) as exc:

@@ -18,6 +18,8 @@ NAMESPACE_LOGGER = "pokearena"
 NOMBRE_SERVICIO = "pokearena-api"
 SalidaLogging = Literal["console", "file", "both"]
 
+# ContextVar guarda el correlation_id por tarea asíncrona (cada petición HTTP tiene el suyo
+# aislado, incluso cuando FastAPI atiende decenas de requests concurrentes en el mismo hilo).
 _correlation_id_ctx: ContextVar[str | None] = ContextVar(
     "pokearena_correlation_id",
     default=None,
@@ -58,20 +60,22 @@ class JsonConsoleFormatter(logging.Formatter):
             "message": record.getMessage(),
         }
 
-        # Imagino que record trae un campo "datos"
+        # Extrae metadatos estructurados enviados vía logger.info(..., extra={"datos": {...}}).
         datos = getattr(record, "datos", None)
-
-        # Confirmamos que datos es un diccionario
         if isinstance(datos, dict):
             payload.update(datos)
 
+        # Inyecta el correlation_id activo para enlazar todos los logs de una misma petición.
         correlacion = _correlation_id_ctx.get()
         if correlacion and "correlation_id" not in payload:
             payload["correlation_id"] = correlacion
 
+        # Si el log viene de una excepción (exc_info=True), adjunta el stacktrace serializado.
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
 
+        # En archivo (pretty=False) emite NDJSON (1 JSON por línea) para ingesta por herramientas;
+        # en consola (pretty=True) lo imprime indentado y con encabezado legible para desarrollo.
         if not self._pretty:
             return json.dumps(payload, ensure_ascii=False, default=str)
 
@@ -111,18 +115,23 @@ def configurar_logging(
     logger_raiz = logging.getLogger(NAMESPACE_LOGGER)
     nivel_numerico = getattr(logging, nivel.upper(), logging.INFO)
     logger_raiz.setLevel(nivel_numerico)
+    # Evita que los logs suban al root logger de Python y se impriman duplicados.
     logger_raiz.propagate = False
 
+    # Limpia handlers previos para que llamar configurar_logging() varias veces sea idempotente.
     for handler_previo in list(logger_raiz.handlers):
         logger_raiz.removeHandler(handler_previo)
         handler_previo.close()
 
+    # Modo "console" o "both": salida estándar en formato JSON legible (o compacto si pretty=False).
     if salida in {"console", "both"}:
         handler_consola = logging.StreamHandler(stream or sys.stdout)
         handler_consola.setLevel(nivel_numerico)
         handler_consola.setFormatter(JsonConsoleFormatter(pretty=pretty_console))
         logger_raiz.addHandler(handler_consola)
 
+    # Modo "file" o "both": escribe en carpeta dedicada con rotación automática por tamaño
+    # (10 MB x 5 respaldos por defecto) para no llenar el disco en QA/PROD.
     if salida in {"file", "both"}:
         if not log_dir:
             raise ValueError("log_dir es obligatorio cuando salida es 'file' o 'both'")
@@ -140,6 +149,7 @@ def configurar_logging(
         handler_archivo.setFormatter(JsonConsoleFormatter(pretty=False))
         logger_raiz.addHandler(handler_archivo)
 
+    # Silencia los GET /metrics 200 que hace Prometheus cada 5s para no contaminar la consola.
     _silenciar_scrapes_metricas_ok()
     return logger_raiz
 

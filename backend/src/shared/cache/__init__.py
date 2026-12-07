@@ -12,10 +12,12 @@ _caches: dict[asyncio.AbstractEventLoop, CachePort] = {}
 
 def get_cache() -> CachePort:
     """Devuelve el adaptador singleton para el event loop activo."""
+    # Un adaptador por event loop evita choques de sockets asíncronos entre tests/workers.
     loop = asyncio.get_running_loop()
     if loop not in _caches:
         settings = get_settings()
         if settings.REDIS_URL:
+            # Import perezoso: permite arrancar en modo InMemory aun sin el paquete redis instalado.
             from .redis_cache import RedisCacheAdapter
 
             _caches[loop] = RedisCacheAdapter(
@@ -23,6 +25,7 @@ def get_cache() -> CachePort:
                 timeout_seconds=settings.CACHE_TIMEOUT_SECONDS,
             )
         else:
+            # Fallback automático en memoria cuando no se configura REDIS_URL.
             _caches[loop] = InMemoryCacheAdapter()
     return _caches[loop]
 

@@ -4,6 +4,7 @@ import re
 
 from fastapi import Response
 
+# Gramática RFC 9110 para parsear ETags en If-None-Match (fuertes "..." o débiles W/"...").
 _MIEMBRO_ETAG = re.compile(r'[ \t]*(?:((?:W/)?"[\x21\x23-\x7e\x80-\xff]*")[ \t]*)?(,|\Z)')
 
 
@@ -29,8 +30,9 @@ def coincide_if_none_match(header: str | None, etag: str) -> bool:
     if header.strip(" \t") == "*":
         return True
 
-    # Una etiqueta opaca puede contener comas. Validar toda la lista conserva
-    # la diferencia entre el wildcard y una lista de etiquetas entrecomilladas.
+    # Según RFC 9110, If-None-Match usa comparación débil (ignora el prefijo "W/").
+    # Parsear toda la cabecera con regex evita fallos si una etiqueta contiene comas internas
+    # y rechaza encabezados malformados devolviendo False (nunca da un 304 indebido).
     objetivo = etag.removeprefix("W/")
     coincide = False
     posicion = 0
