@@ -17,17 +17,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 import io
+import logging
 import os
 import random
 import re
 import sys
 from dataclasses import dataclass
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from PIL import Image, ImageDraw
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 # Asegurar salida UTF-8 en terminales Windows
 if sys.platform == "win32":
@@ -51,6 +55,21 @@ ASSETS_DIR = ROOT_DIR / "resources" / "image_ensambler"
 
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
+
+from src.modules.catalogo.gestion_cartas.domain.carta_model import DatosCarta  # noqa: E402
+from src.modules.catalogo.gestion_cartas.domain.proyeccion_carta import ProyeccionCarta  # noqa: E402
+from src.modules.catalogo.gestion_cartas.ports.creacion_ports import ClaveCreacion  # noqa: E402
+from src.modules.catalogo.gestion_cartas.services.cartas_service import (  # noqa: E402
+    ActorCreacion,
+    CrearCarta,
+    ErrorCreacion,
+    SolicitudCrearCarta,
+    _huella,
+)
+from src.modules.catalogo.gestion_cartas.services.proyeccion_service import (  # noqa: E402
+    _requiere_sincronizacion,
+)
+from src.shared.config import Settings, get_settings  # noqa: E402
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,33 +200,6 @@ TIPOS_CONFIG: dict[str, ConfigTipo] = {
         color_inferior=(248, 198, 78),
     ),
 }
-
-
-def cargar_entorno_desarrollo() -> None:
-    """Carga variables de .env si existe y asegura valores por defecto de desarrollo."""
-    env_path = ROOT_DIR / ".env"
-    if env_path.exists():
-        with open(env_path, encoding="utf-8", errors="replace") as f:
-            for linea in f:
-                linea = linea.strip()
-                if linea and not linea.startswith("#") and "=" in linea:
-                    k, v = linea.split("=", 1)
-                    clave = k.strip()
-                    valor = v.strip().strip("'\"")
-                    if valor and clave not in os.environ:
-                        os.environ[clave] = valor
-
-    os.environ.setdefault("ENVIRONMENT", "development")
-    os.environ.setdefault(
-        "DATABASE_URL",
-        "postgresql+asyncpg://orm_media_test:app_pass_2026@localhost:5432/pokearena_alembic_frontend_dev",
-    )
-    os.environ.setdefault(
-        "MONGO_URL",
-        "mongodb://mongoadmin:mongo_secure_pass_2026@localhost:27017/pokearena_catalog_frontend_dev?authSource=admin&directConnection=true",
-    )
-    os.environ.setdefault("MONGO_DB", "pokearena_catalog_frontend_dev")
-    os.environ.setdefault("MONGO_GRIDFS_BUCKET", "card_assets")
 
 
 def formatear_nombre_pokemon(ruta_sprite: Path) -> str:
@@ -374,206 +366,293 @@ class EnsambladorCartas:
         return salida.getvalue()
 
 
-async def _sincronizar_proyeccion_mongo(total_esperado: int) -> int:
-    """Verifica y reconcilia las cartas generadas hacia MongoDB cards_projection."""
-    from src.modules.catalogo.catalogo_module import componer_reconciliador_cartas
-
-    reconciliador = componer_reconciliador_cartas()
-    resultado = await reconciliador.conciliar()
-    return resultado.sincronizadas + resultado.omitidas
+class ErrorGenerador(RuntimeError):
+    """Diagnóstico controlado que puede mostrarse al operador."""
 
 
-async def generar_e_inyectar_cartas(
-    cantidad: int,
-    *,
-    semilla: int | None = None,
-    preview_dir: Path | None = None,
-) -> int:
-    """Genera e inyecta `cantidad` cartas en PostgreSQL, GridFS y cards_projection."""
-    cargar_entorno_desarrollo()
+@dataclass(frozen=True, slots=True)
+class Opciones:
+    cantidad: int
+    rareza: str | None
+    semilla: int | None
+    lote: str
+    confirmacion_original: bool
+    verificar: bool
+    preview_dir: Path | None
 
-    from src.database.mongodb.connection import close_mongo_connection
-    from src.database.postgresql.connection import engine
-    from src.modules.catalogo.catalogo_module import (
-        aplicacion_cartas,
-        crear_servicio_crear_carta,
-        dominio_cartas,
-        listar_habilidades,
-    )
+    @property
+    def prefijo(self) -> str:
+        return f"seed-card:{self.lote}:"
 
-    rng = random.Random(semilla)
-    ensamblador = EnsambladorCartas(ASSETS_DIR)
 
-    # Inventariar sprites por tipo elemental
+def validar_destino(ajustes: Settings, *, confirmar_original: bool) -> None:
+    ajustes.verificar_destinos("api")
+    if (ajustes.ORIGINAL_RUNTIME == "api") != confirmar_original:
+        raise ErrorGenerador("El destino original exige ORIGINAL_RUNTIME=api y --confirm-original.")
+
+
+async def preparar_lote(
+    opciones: Opciones, habilidades: list[str], ensamblador: EnsambladorCartas,
+) -> list[SolicitudCrearCarta]:
+    """Firma el plan completo antes de operar, incluso si el lote quedó incompleto."""
+    if not habilidades:
+        raise ErrorGenerador("El catálogo no tiene habilidades disponibles.")
+    rng = random.Random(opciones.semilla if opciones.semilla is not None else opciones.lote)
+    fija = next((r for r in RAREZAS_CONFIG if r.codigo == opciones.rareza), None)
     sprites_por_tipo: dict[str, list[Path]] = {}
-    for codigo_tipo, cfg_tipo in TIPOS_CONFIG.items():
-        carpeta = ASSETS_DIR / cfg_tipo.carpeta_sprites
-        archivos = sorted(
+    for tipo, config in TIPOS_CONFIG.items():
+        carpeta = ASSETS_DIR / config.carpeta_sprites
+        sprites = sorted(
             p for p in carpeta.iterdir()
             if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif"}
         )
-        if not archivos:
-            raise RuntimeError(f"No se encontraron sprites en {carpeta}")
-        rng.shuffle(archivos)
-        sprites_por_tipo[codigo_tipo] = archivos
+        if not sprites:
+            raise ErrorGenerador("Faltan sprites de uno o más tipos elementales.")
+        rng.shuffle(sprites)
+        sprites_por_tipo[tipo] = sprites
 
-    if preview_dir is not None:
-        preview_dir.mkdir(parents=True, exist_ok=True)
-
-    print("=" * 72)
-    print(f"  GENERADOR E INYECTOR DE CARTAS POKÉ-ARENA (N = {cantidad})")
-    print("=" * 72)
-    print(
-        "  Distribución de probabilidad: "
-        + ", ".join(f"{r.etiqueta}={int(r.probabilidad * 100)}%" for r in RAREZAS_CONFIG)
-    )
-    print(f"  Resolución de ensamblaje    : {CARD_WIDTH}x{CARD_HEIGHT} px (5:7 exacto)")
-    print("-" * 72)
-
-    try:
-        # Consultar habilidades disponibles en la base de datos (fallback a HAB-000)
-        try:
-            habilidades_db = await listar_habilidades()
-            codigos_habilidad = [codigo for codigo, _ in habilidades_db] or ["HAB-000"]
-        except Exception:
-            codigos_habilidad = ["HAB-000"]
-
-        servicio = crear_servicio_crear_carta()
-        actor = aplicacion_cartas.ActorCreacion(id="script-generador-cartas")
-
-        tipos_claves = list(TIPOS_CONFIG.keys())
-        cursores_sprites: dict[str, int] = {k: 0 for k in tipos_claves}
-        conteo_rarezas: dict[str, int] = {r.codigo: 0 for r in RAREZAS_CONFIG}
-        conteo_tipos: dict[str, int] = {k: 0 for k in tipos_claves}
-
-        creadas = 0
-        for indice in range(1, cantidad + 1):
-            # Selección de tipo elemental y rareza según probabilidad matemática
-            codigo_tipo = rng.choice(tipos_claves)
-            cfg_tipo = TIPOS_CONFIG[codigo_tipo]
-            cfg_rareza = sortear_rareza(rng)
-
-            # Seleccionar animal/Pokémon de la carpeta correspondiente al tipo
-            lista_sprites = sprites_por_tipo[codigo_tipo]
-            pos = cursores_sprites[codigo_tipo] % len(lista_sprites)
-            cursores_sprites[codigo_tipo] += 1
-            ruta_sprite = lista_sprites[pos]
-
-            nombre_carta = formatear_nombre_pokemon(ruta_sprite)
-            costo = rng.randint(cfg_rareza.costo_min, cfg_rareza.costo_max)
-            poder = rng.randint(cfg_rareza.poder_min, cfg_rareza.poder_max)
-            habilidad = rng.choice(codigos_habilidad)
-
-            # Ensamblar imagen 5:7 superponiendo fondo + Pokémon + marco + escudo de tipo
-            bytes_png = await asyncio.to_thread(
-                ensamblador.ensamblar_png,
-                cfg_tipo,
-                cfg_rareza,
-                ruta_sprite,
-                indice * 1000 + rng.randint(1, 999),
-            )
-
-            datos_carta = dominio_cartas.DatosCarta(
-                nombre=nombre_carta,
-                costo=costo,
-                poder=poder,
-                tipo=codigo_tipo,
-                rareza=cfg_rareza.codigo,
-                habilidad=habilidad,
-            )
-            clave_idempotencia = f"seed-card-{uuid4()}"
-            solicitud = aplicacion_cartas.SolicitudCrearCarta(
-                clave_idempotencia=clave_idempotencia,
-                datos=datos_carta,
-                original=bytes_png,
-            )
-
-            resultado = await servicio.ejecutar(actor, solicitud)
-            creadas += 1
-            conteo_rarezas[cfg_rareza.codigo] += 1
-            conteo_tipos[codigo_tipo] += 1
-
-            if preview_dir is not None:
-                nombre_seguro = re.sub(r"[^\w\-]+", "_", nombre_carta)
-                archivo_preview = preview_dir / f"{resultado.codigo}_{nombre_seguro}.png"
-                archivo_preview.write_bytes(bytes_png)
-
-            print(
-                f"  [{indice:03d}/{cantidad:03d}] {resultado.codigo} | "
-                f"{nombre_carta:<22} | Tipo: {cfg_tipo.etiqueta:<9} | "
-                f"Rareza: {cfg_rareza.etiqueta:<10} | Costo: {costo:2d} | Poder: {poder:2d}"
-            )
-
-        # Verificar concordancia SQL -> MongoDB cards_projection
-        print("-" * 72)
-        print("  Verificando concordancia en MongoDB ('cards_projection')...")
-        proyectadas = await _sincronizar_proyeccion_mongo(creadas)
-
-        print("=" * 72)
-        print(f"  ¡PROCESO COMPLETADO! {creadas} cartas inyectadas y {proyectadas} proyectadas.")
-        print("  Resumen por rareza : " + ", ".join(f"{k}: {v}" for k, v in conteo_rarezas.items()))
-        print("  Resumen por tipo   : " + ", ".join(f"{k}: {v}" for k, v in conteo_tipos.items()))
-        print("=" * 72)
-        return 0
-    finally:
-        await close_mongo_connection()
-        await engine.dispose()
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Ensambla e inyecta N cartas aleatorias en Poké-Arena."
-    )
-    parser.add_argument(
-        "cantidad",
-        nargs="?",
-        type=int,
-        default=CANTIDAD_CARTAS_DEFAULT,
-        help=f"Cantidad N de cartas a generar (por defecto: {CANTIDAD_CARTAS_DEFAULT})",
-    )
-    parser.add_argument(
-        "-n",
-        "--count",
-        dest="cantidad_flag",
-        type=int,
-        default=None,
-        help="Alternativa por bandera para indicar la cantidad N de cartas",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=None,
-        help="Semilla opcional para reproducibilidad del sorteo",
-    )
-    parser.add_argument(
-        "--preview-dir",
-        type=Path,
-        default=None,
-        help="Directorio opcional donde guardar también copia local de las imágenes ensambladas",
-    )
-
-    args = parser.parse_args()
-    n = args.cantidad_flag if args.cantidad_flag is not None else args.cantidad
-    if n < 1:
-        print("[ERROR] La cantidad de cartas N debe ser un entero mayor o igual a 1.")
-        return 1
-
-    try:
-        return asyncio.run(
-            generar_e_inyectar_cartas(
-                n,
-                semilla=args.seed,
-                preview_dir=args.preview_dir,
-            )
+    cursores = dict.fromkeys(sprites_por_tipo, 0)
+    tipos = tuple(TIPOS_CONFIG)
+    materiales: list[tuple[DatosCarta, bytes]] = []
+    firma = sha256(f"v1:{opciones.cantidad}:{opciones.rareza}:{opciones.semilla}".encode())
+    for indice in range(1, opciones.cantidad + 1):
+        tipo = rng.choice(tipos)
+        rareza = fija if fija is not None else sortear_rareza(rng)
+        sprites = sprites_por_tipo[tipo]
+        sprite = sprites[cursores[tipo] % len(sprites)]
+        cursores[tipo] += 1
+        datos = DatosCarta(
+            nombre=f"SEED-{opciones.lote}--{indice:03d} {formatear_nombre_pokemon(sprite)}"[:100],
+            costo=rng.randint(rareza.costo_min, rareza.costo_max),
+            poder=rng.randint(rareza.poder_min, rareza.poder_max),
+            tipo=tipo,
+            rareza=rareza.codigo,
+            habilidad=rng.choice(habilidades),
+        ).normalizados()
+        png = await asyncio.to_thread(
+            ensamblador.ensamblar_png, TIPOS_CONFIG[tipo], rareza,
+            sprite, indice * 1000 + rng.randint(1, 999),
         )
-    except KeyboardInterrupt:
-        print("\n[INFO] Operación cancelada por el usuario.")
-        return 130
-    except Exception as exc:
-        print(f"\n[ERROR] Falló la generación de cartas: {exc}")
+        firma.update(_huella(datos, png).encode())
+        materiales.append((datos, png))
+
+    prefijo = f"{opciones.prefijo}v1:{firma.hexdigest()}:"
+    return [
+        SolicitudCrearCarta(f"{prefijo}{indice}", datos, png)
+        for indice, (datos, png) in enumerate(materiales, start=1)
+    ]
+
+
+async def leer_lote(
+    conexion: AsyncConnection, prefijo: str, actor: ActorCreacion,
+) -> list[dict[str, Any]]:
+    filas = await conexion.execute(
+        text("""
+            SELECT r.actor_id, r.idempotency_key, r.request_hash, r.response_status,
+                   c.id, c.code, c.name, c.version, c.card_type, c.rarity, c.cost,
+                   c.power, c.ability_id, a.code AS ability_code, a.name AS ability_name,
+                   c.image_id, i.state AS image_status
+            FROM public.shared_idempotency_records r
+            LEFT JOIN public.catalog_cards c ON c.id = r.resource_id
+            LEFT JOIN public.catalog_abilities a ON a.id = c.ability_id
+            LEFT JOIN public.catalog_card_images i ON i.id = c.image_id
+            WHERE r.operation = :operacion AND starts_with(r.idempotency_key, :prefijo)
+        """),
+        {"operacion": ClaveCreacion(actor.id, prefijo).operacion, "prefijo": prefijo},
+    )
+    return [dict(fila) for fila in filas.mappings()]
+
+
+def comprobar_compatibilidad(
+    registros: list[dict[str, Any]], plan: list[SolicitudCrearCarta], actor: ActorCreacion,
+) -> None:
+    huellas = {c.clave_idempotencia: _huella(c.datos, c.original) for c in plan}
+    if any(
+        r["actor_id"] != actor.id
+        or huellas.get(r["idempotency_key"]) != r["request_hash"]
+        for r in registros
+    ):
+        raise ErrorGenerador("Lote incompatible: use la cuenta y el plan originales u otro --batch.")
+
+
+def verificar_lote(
+    registros: list[dict[str, Any]], plan: list[SolicitudCrearCarta],
+    proyecciones: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Cruza cada reserva confirmada con su carta, imagen SQL READY y snapshot MongoDB."""
+    por_clave = {r["idempotency_key"]: r for r in registros}
+    verificados = []
+    for indice, carta in enumerate(plan, start=1):
+        fila = por_clave.get(carta.clave_idempotencia)
+        if not fila or fila["response_status"] != 201 or not fila["id"] or not fila["image_id"]:
+            raise ErrorGenerador(f"Carta {indice}: falta confirmación SQL o imagen READY.")
+        datos = carta.datos
+        if (
+            fila["name"], fila["card_type"], fila["rarity"], fila["cost"], fila["power"],
+            fila["ability_code"], fila["image_status"],
+        ) != (
+            datos.nombre, datos.tipo, datos.rareza, datos.costo, datos.poder, datos.habilidad, "READY",
+        ):
+            raise ErrorGenerador(f"Carta {indice}: los datos SQL o el estado de imagen difieren.")
+        campos = {
+            k: v for k, v in fila.items()
+            if k not in {"actor_id", "idempotency_key", "response_status", "request_hash", "version"}
+        }
+        esperado = ProyeccionCarta(fila["id"], fila["version"], campos)
+        if _requiere_sincronizacion(esperado, proyecciones.get(esperado.id)):
+            raise ErrorGenerador(f"Carta {indice}: la proyección MongoDB falta o difiere de SQL.")
+        verificados.append(fila["code"])
+    if len(set(verificados)) != len(plan):
+        raise ErrorGenerador("El lote no tiene una carta distinta por posición.")
+    return verificados
+
+
+async def aplicar_lote(
+    plan: list[SolicitudCrearCarta], servicio: CrearCarta, actor: ActorCreacion,
+    preview_dir: Path | None,
+) -> tuple[int, int]:
+    nuevas = repetidas = 0
+    for indice, carta in enumerate(plan, start=1):
+        try:
+            resultado = await servicio.ejecutar(actor, carta)
+        except ErrorCreacion as exc:
+            raise ErrorGenerador(
+                f"Carta {indice}: {exc.tipo.value}. Progreso confirmado en esta ejecución: "
+                f"{nuevas} nuevas, {repetidas} recuperadas. Reintente con el mismo lote."
+            ) from None
+        repetidas += int(resultado.repetida)
+        nuevas += int(not resultado.repetida)
+        if preview_dir is not None:
+            (preview_dir / f"{resultado.codigo}.png").write_bytes(carta.original)
+    return nuevas, repetidas
+
+
+async def generar_e_inyectar_cartas(opciones: Opciones, token: str) -> int:
+    ajustes = get_settings()
+    validar_destino(ajustes, confirmar_original=opciones.confirmacion_original)
+    from src.database.mongodb.connection import (
+        close_mongo_connection,
+        get_mongo_db,
+        verificar_mongo_original,
+    )
+    from src.database.postgresql.connection import engine
+    from src.database.postgresql.destino_original import IDENTIDAD_SQL, destino_original_activo
+    from src.database.postgresql.revisiones import REVISION_TIPO_CUENTA, REVISIONES_CARTAS
+    from src.modules.catalogo.catalogo_module import (
+        componer_reconciliador_cartas,
+        crear_servicio_crear_carta,
+        listar_habilidades,
+    )
+    from src.modules.identidad.identidad_module import requerir_administrador
+
+    try:
+        async with engine.begin() as conexion:
+            await conexion.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY"))
+            identidad = tuple((await conexion.execute(IDENTIDAD_SQL)).one())
+            original = opciones.confirmacion_original
+            permitido = (
+                destino_original_activo(identidad, "api") if original
+                else identidad[0].startswith("pokearena_alembic_") and not any(identidad[3:])
+            )
+            if not permitido:
+                raise ErrorGenerador("La identidad SQL del destino no está autorizada.")
+            revisiones = {REVISION_TIPO_CUENTA} if original else REVISIONES_CARTAS
+            revision = await conexion.scalar(text("SELECT version_num FROM public.alembic_version"))
+            if revision not in revisiones:
+                raise ErrorGenerador("La revisión aplicada del destino no está autorizada.")
+            if original:
+                await verificar_mongo_original("api")
+
+            # Usa la misma dependencia que POST /content/cards. El ID es parte de la idempotencia.
+            actor = ActorCreacion(await requerir_administrador(token=token))
+            # Coordina el nombre de lote entre operadores, además del lock por carta del servicio.
+            if not await conexion.scalar(
+                text("SELECT pg_try_advisory_xact_lock(hashtextextended(:lote, 0))"),
+                {"lote": f"pokearena:{opciones.prefijo}"},
+            ):
+                raise ErrorGenerador("Otra ejecución usa el mismo lote. Reintente más tarde.")
+            habilidades = [codigo for codigo, _ in await listar_habilidades()]
+            plan = await preparar_lote(opciones, habilidades, EnsambladorCartas(ASSETS_DIR))
+            registros = await leer_lote(conexion, opciones.prefijo, actor)
+            comprobar_compatibilidad(registros, plan, actor)
+
+            if not opciones.verificar:
+                if opciones.preview_dir is not None:
+                    opciones.preview_dir.mkdir(parents=True, exist_ok=True)
+                nuevas, repetidas = await aplicar_lote(
+                    plan, crear_servicio_crear_carta(), actor, opciones.preview_dir,
+                )
+                print(f"Creación confirmada: {nuevas} nuevas, {repetidas} recuperadas.")
+                await componer_reconciliador_cartas().conciliar()
+                registros = await leer_lote(conexion, opciones.prefijo, actor)
+                comprobar_compatibilidad(registros, plan, actor)
+            ids = [r["id"] for r in registros if r["id"]]
+            proyecciones = {
+                doc["_id"]: doc
+                async for doc in get_mongo_db()["cards_projection"].find({"_id": {"$in": ids}})
+            }
+            codigos = verificar_lote(registros, plan, proyecciones)
+            print(f"Lote {opciones.lote}: {len(codigos)} SQL READY y proyectadas en MongoDB.")
+            print(f"Códigos: {', '.join(codigos)}")
+            return 0
+    finally:
+        try:
+            await close_mongo_connection()
+        finally:
+            await engine.dispose()
+
+
+def argumentos(argv: list[str] | None = None) -> Opciones:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("cantidad", nargs="?", type=int)
+    parser.add_argument("-n", "--count", type=int)
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--rarity", choices=[r.codigo for r in RAREZAS_CONFIG])
+    parser.add_argument("--batch", help="Identificador estable de hasta 32 caracteres ASCII.")
+    parser.add_argument("--confirm-original", action="store_true")
+    parser.add_argument("--verify-only", action="store_true", help="Comprueba el lote sin crearlo.")
+    parser.add_argument("--preview-dir", type=Path)
+    args = parser.parse_args(argv)
+    if args.cantidad is not None and args.count is not None:
+        parser.error("Use la cantidad posicional o --count.")
+    cantidad = args.count if args.count is not None else args.cantidad
+    if cantidad is not None and cantidad < 1:
+        parser.error("La cantidad debe ser mayor o igual a 1.")
+    if (args.confirm_original or args.verify_only) and not args.batch:
+        parser.error("El modo original y --verify-only requieren --batch.")
+    if args.batch is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", args.batch):
+        parser.error("--batch debe contener entre 1 y 32 letras ASCII, dígitos, guiones o guiones bajos.")
+    if args.verify_only and args.preview_dir is not None:
+        parser.error("--verify-only no admite --preview-dir.")
+    return Opciones(
+        cantidad or CANTIDAD_CARTAS_DEFAULT, args.rarity, args.seed,
+        args.batch or uuid4().hex, args.confirm_original, args.verify_only, args.preview_dir,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    opciones = argumentos(argv)
+    token = os.environ.get("POKEARENA_ADMIN_BEARER", "")
+    if not token:
+        print("[ERROR] Configure POKEARENA_ADMIN_BEARER con una sesión administrativa vigente.")
         return 1
+
+    print(f"Lote {opciones.lote}. Plan: {opciones.cantidad} cartas, rareza {opciones.rareza or 'sorteada'}.")
+    nivel_anterior = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        return asyncio.run(generar_e_inyectar_cartas(opciones, token))
+    except KeyboardInterrupt:
+        print("[INFO] Operación cancelada. Consulte o reintente con los mismos argumentos.")
+        return 130
+    except ErrorGenerador as exc:
+        print(f"[ERROR] {exc}")
+    except Exception:
+        print("[ERROR] Operación detenida. Revise sesión, destino, permisos y estado del lote.")
+    finally:
+        logging.disable(nivel_anterior)
+    return 1
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

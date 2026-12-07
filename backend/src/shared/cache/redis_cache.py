@@ -52,7 +52,7 @@ class RedisCacheAdapter:
     async def get(self, key: str) -> str | None:
         try:
             valor = await asyncio.wait_for(self._client.get(key), timeout=self._timeout)
-        except (RedisError, TimeoutError, OSError) as exc:
+        except (RedisError, TimeoutError, OSError, UnicodeDecodeError) as exc:
             self._registrar_fallo("get", exc)
             return None
         if valor is None:

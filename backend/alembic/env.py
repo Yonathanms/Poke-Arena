@@ -12,12 +12,15 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import command, context
-from src.database.postgresql.destino_original import IDENTIDAD_SQL, identidad_original_valida
-from src.database.postgresql.migracion_original import es_upgrade_original_controlado
-from src.database.postgresql.revisiones import REVISION_TIPO_CUENTA
+from src.database.postgresql.destino_original import IDENTIDAD_SQL
+from src.database.postgresql.migracion_original import (
+    MigracionOriginalRechazada,
+    PlanMigracionOriginal,
+    obtener_plan_original,
+    verificar_origen_original,
+)
 from src.shared.config import MigrationOptIn, MigrationSettings
 from src.shared.destinos_originales import (
-    ROL_MIGRADOR_ORIGINAL,
     ROL_SQL_ORIGINAL,
     impedir_originales_en_pruebas,
     postgres_protegido,
@@ -29,12 +32,20 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 target_metadata = None
-_ERROR_CORTE = "Use migrate_original.py para el único upgrade original autorizado"
+_ERROR_CORTE = "Use migrate_original.py --revision ID_COMPLETO para el upgrade original autorizado"
 
 
 def run_migrations_offline() -> None:
     """Rechaza SQL offline: 002 inspecciona y consulta el estado real del legado."""
     raise RuntimeError("La cadena histórica requiere conexión a una base aislada; no admite --sql")
+
+
+def _exigir_plan_original() -> PlanMigracionOriginal:
+    """Comprueba el argumento literal antes de conectar y también antes del DDL."""
+    plan = obtener_plan_original(config)
+    if plan is None or context.get_context().opts.get("destination_rev") != plan.destino:
+        raise MigracionOriginalRechazada(_ERROR_CORTE)
+    return plan
 
 
 def do_run_migrations(connection: Connection, *, original: bool = False) -> None:
@@ -44,26 +55,28 @@ def do_run_migrations(connection: Connection, *, original: bool = False) -> None
     El contexto confirma al terminar; ante error revierte su transacción. Si el
     llamador suministra una transacción externa, conserva su responsabilidad.
     """
-    context.configure(connection=connection, target_metadata=target_metadata)
+    plan = _exigir_plan_original() if original else None
+    if plan is not None:
+        context.configure(
+            connection=connection, target_metadata=target_metadata,
+            version_table_schema="public", transactional_ddl=True, transaction_per_migration=False,
+        )
+    else:
+        context.configure(connection=connection, target_metadata=target_metadata)
     with context.begin_transaction():
-        identity = tuple(connection.execute(IDENTIDAD_SQL).one())
-        if original:
+        if plan is not None:
+            # La revisión debe leerse con un snapshot posterior a adquirir el lock.
+            connection.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+            connection.execute(text("SET LOCAL search_path TO public"))
+            verificar_origen_original(connection, plan)
+        else:
+            identity = tuple(connection.execute(IDENTIDAD_SQL).one())
             if (
-                not identidad_original_valida(identity, ROL_MIGRADOR_ORIGINAL)
-                or context.get_revision_argument() != REVISION_TIPO_CUENTA
-                or connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                != "008_flex_card_img_dims"
-                or not connection.execute(text(
-                    "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = :role)"
-                ), {"role": ROL_SQL_ORIGINAL}).scalar_one()
+                not identity[0].startswith("pokearena_alembic_")
+                or identity[1] == ROL_SQL_ORIGINAL
+                or any(identity[3:])
             ):
-                raise RuntimeError("El corte original requiere 008 → 014 y el rol de aplicación")
-        elif (
-            not identity[0].startswith("pokearena_alembic_")
-            or identity[1] == ROL_SQL_ORIGINAL
-            or any(identity[3:])
-        ):
-            raise RuntimeError("Destino o rol fuera del aislamiento autorizado para 1B.1")
+                raise RuntimeError("Destino o rol fuera del aislamiento autorizado para 1B.1")
         context.run_migrations()
 
 
@@ -121,20 +134,16 @@ def run_migrations_online() -> None:
 
     connection = config.attributes.get("connection")
     if connection is not None:
-        if postgres_protegido(connection.engine.url) or es_upgrade_original_controlado(config):
+        if postgres_protegido(connection.engine.url) or obtener_plan_original(config) is not None:
             raise RuntimeError("No se admite un destino protegido con conexión inyectada")
         do_run_migrations(connection)
         return
 
     settings = MigrationSettings()
     if settings.ORIGINAL_MIGRATION_ENABLED:
-        if (
-            not es_upgrade_original_controlado(config)
-            or context.get_revision_argument() != REVISION_TIPO_CUENTA
-        ):
-            raise RuntimeError(_ERROR_CORTE)
+        _exigir_plan_original()
         impedir_originales_en_pruebas()
-    elif es_upgrade_original_controlado(config):
+    elif obtener_plan_original(config) is not None:
         raise RuntimeError("El upgrade original exige ORIGINAL_MIGRATION_ENABLED=true")
     asyncio.run(run_async_migrations(settings))
 
